@@ -10,7 +10,7 @@ use super::color::Rgba;
 use super::text::{Text, TextStyle};
 use super::Ui;
 use resvg::tiny_skia::{
-    FillRule, Paint, Path, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Rect as SkRect, Stroke, Transform,
+    FillRule, FilterQuality, Paint, Path, PathBuilder, Pattern, Pixmap, PixmapMut, PixmapPaint, Rect as SkRect, SpreadMode, Stroke, Transform,
 };
 use std::rc::Rc;
 use taffy::prelude::*;
@@ -75,6 +75,12 @@ pub struct El<A> {
     pub bars: Vec<BarSpec>,
     /// Wrapped text set centred, line by line (`text-center`).
     pub text_center: bool,
+    /// Frosted glass: what is already drawn under the box, blurred this far (logical pixels)
+    /// inside its rounded shape, before the fill tints it.
+    pub glass: Option<f32>,
+    /// The scrollbars this box records (`bar`) stop this far short of its bottom: something
+    /// floats over the rest.
+    pub bars_short: f32,
 }
 
 /// `display: flex`, row - the default for every element, as nearly every element in the
@@ -96,6 +102,8 @@ pub fn div<A>() -> El<A> {
         scrollbar: None,
         live: false,
         shadow: None,
+        glass: None,
+        bars_short: 0.0,
         scroll_key: None,
         bars: Vec::new(),
         text_center: false,
@@ -440,6 +448,16 @@ impl<A> El<A> {
     }
     /// `shadow-lg` is (4, 12, 0.25); `shadow-2xl` (16, 40, 0.35) - near enough to the
     /// layered box-shadows Tailwind writes, on this dark ground.
+    /// Frosted glass, `blur` logical pixels deep: see `El::glass`.
+    pub fn glass(mut self, blur: f32) -> Self {
+        self.glass = Some(blur);
+        self
+    }
+    /// See `El::bars_short`.
+    pub fn bars_short(mut self, by: f32) -> Self {
+        self.bars_short = by.max(0.0);
+        self
+    }
     pub fn shadow(mut self, y: f32, blur: f32, opacity: f32) -> Self {
         self.shadow = Some((y, blur, opacity));
         self
@@ -512,7 +530,7 @@ pub fn render<A: Clone + PartialEq>(ui: &mut Ui, root: &El<A>, target: &mut Pixm
     let mut hits = Vec::new();
     let mut pm = target.as_mut();
     let clip = [0.0, 0.0, width, height];
-    paint_node(ui, &tree, root_id, root, (0.0, 0.0), clip, scale, 1.0, false, hovered, &mut pm, &mut hits, true);
+    paint_node(ui, &tree, root_id, root, (0.0, 0.0), clip, scale, 1.0, false, hovered, &mut Out::Cpu(&mut pm), &mut hits, true);
     let width = pm.width();
     for b in ui.backdrops.iter_mut() {
         let Some(c) = b.cover else { continue };
@@ -594,13 +612,13 @@ fn layout<A>(ui: &mut Ui, root: &El<A>, width: f32, height: f32) -> (TaffyTree<u
 }
 
 /// The whole device pixels a CSS rectangle touches, inside the target.
-fn device_rect(r: [f32; 4], scale: f32, pm: &PixmapMut) -> [u32; 4] {
+fn device_rect(r: [f32; 4], scale: f32, (width, height): (u32, u32)) -> [u32; 4] {
     let clamp = |v: f32, max: u32| (v.max(0.0) as u32).min(max);
     [
-        clamp((r[0] * scale).floor(), pm.width()),
-        clamp((r[1] * scale).floor(), pm.height()),
-        clamp((r[2] * scale).ceil(), pm.width()),
-        clamp((r[3] * scale).ceil(), pm.height()),
+        clamp((r[0] * scale).floor(), width),
+        clamp((r[1] * scale).floor(), height),
+        clamp((r[2] * scale).ceil(), width),
+        clamp((r[3] * scale).ceil(), height),
     ]
 }
 
@@ -646,7 +664,7 @@ fn seek_live<A: Clone + PartialEq>(
         return;
     }
     if el.live {
-        let rect = device_rect(visible, scale, pm);
+        let rect = device_rect(visible, scale, (pm.width(), pm.height()));
         let Some(backdrop) = ui.backdrops.get(*index).filter(|b| b.rect == rect) else {
             *ok = false;
             return;
@@ -664,7 +682,7 @@ fn seek_live<A: Clone + PartialEq>(
         // Nothing may land outside what was just restored, or it would pile up frame on frame.
         let bounds = [rect[0] as f32 / scale, rect[1] as f32 / scale, rect[2] as f32 / scale, rect[3] as f32 / scale];
         let mut hits = Vec::new();
-        paint_node(ui, tree, node, el, origin, intersect(clip, bounds), scale, inherited, false, hovered, pm, &mut hits, false);
+        paint_node(ui, tree, node, el, origin, intersect(clip, bounds), scale, inherited, false, hovered, &mut Out::Cpu(&mut *pm), &mut hits, false);
         // And what is drawn over it goes back on top.
         let backdrop = &ui.backdrops[*index - 1];
         if let (Some(c), Some(patch)) = (backdrop.cover, backdrop.patch.as_ref()) {
@@ -739,13 +757,13 @@ fn paint_node<A: Clone + PartialEq>(
     inherited: f32,
     flatten: bool,
     hovered: Option<&A>,
-    pm: &mut PixmapMut,
+    out: &mut Out,
     hits: &mut Vec<Hit<A>>,
     record: bool,
 ) {
     let was = ui.in_live;
     ui.in_live |= el.live;
-    paint_one(ui, tree, node, el, origin, clip, scale, inherited, flatten, hovered, pm, hits, record);
+    paint_one(ui, tree, node, el, origin, clip, scale, inherited, flatten, hovered, out, hits, record);
     ui.in_live = was;
 }
 
@@ -761,7 +779,7 @@ fn paint_one<A: Clone + PartialEq>(
     inherited: f32,
     flatten: bool,
     hovered: Option<&A>,
-    pm: &mut PixmapMut,
+    out: &mut Out,
     hits: &mut Vec<Hit<A>>,
     record: bool,
 ) {
@@ -776,19 +794,23 @@ fn paint_one<A: Clone + PartialEq>(
     if visible[2] <= visible[0] || visible[3] <= visible[1] {
         return;
     }
-    // Drawn over a live element recorded earlier: that one is covered.
-    if record && !ui.in_live && !ui.backdrops.is_empty() && draws(el) {
-        let r = device_rect(visible, scale, pm);
-        for b in ui.backdrops.iter_mut() {
-            let o = [r[0].max(b.rect[0]), r[1].max(b.rect[1]), r[2].min(b.rect[2]), r[3].min(b.rect[3])];
-            if o[0] < o[2] && o[1] < o[3] {
-                b.cover = Some(b.cover.map_or(o, |c| [c[0].min(o[0]), c[1].min(o[1]), c[2].max(o[2]), c[3].max(o[3])]));
+    // The animation frames' bookkeeping, which only the CPU renderer has: on the GPU every
+    // frame is drawn whole.
+    if let Out::Cpu(pm) = out {
+        // Drawn over a live element recorded earlier: that one is covered.
+        if record && !ui.in_live && !ui.backdrops.is_empty() && draws(el) {
+            let r = device_rect(visible, scale, (pm.width(), pm.height()));
+            for b in ui.backdrops.iter_mut() {
+                let o = [r[0].max(b.rect[0]), r[1].max(b.rect[1]), r[2].min(b.rect[2]), r[3].min(b.rect[3])];
+                if o[0] < o[2] && o[1] < o[3] {
+                    b.cover = Some(b.cover.map_or(o, |c| [c[0].min(o[0]), c[1].min(o[1]), c[2].max(o[2]), c[3].max(o[3])]));
+                }
             }
         }
-    }
-    if el.live && record {
-        let rect = device_rect(visible, scale, pm);
-        snapshot(ui, pm, rect);
+        if el.live && record {
+            let rect = device_rect(visible, scale, (pm.width(), pm.height()));
+            snapshot(ui, pm, rect);
+        }
     }
 
     // CSS fades an element and everything in it as one picture: the play button's glyph
@@ -798,58 +820,79 @@ fn paint_one<A: Clone + PartialEq>(
     // same picture, and text would lose its ClearType in a transparent layer (as it does in
     // Chromium).
     if !flatten && el.opacity < 1.0 && !el.children.is_empty() && (el.bg.is_some() || el.border_color.is_some()) {
-        let [lx, ly, rx, ry] = snap(visible, scale);
-        let Some(mut layer) = Pixmap::new((rx - lx).max(1.0) as u32, (ry - ly).max(1.0) as u32) else { return };
-        let shift = (lx / scale, ly / scale);
-        let mut inner = Vec::new();
-        paint_node(
-            ui,
-            tree,
-            node,
-            el,
-            (origin.0 - shift.0, origin.1 - shift.1),
-            [clip[0] - shift.0, clip[1] - shift.1, clip[2] - shift.0, clip[3] - shift.1],
-            scale,
-            1.0,
-            true,
-            hovered,
-            &mut layer.as_mut(),
-            &mut inner,
-            false,
-        );
-        for mut hit in inner {
-            hit.rect = [hit.rect[0] + lx, hit.rect[1] + ly, hit.rect[2] + lx, hit.rect[3] + ly];
-            hits.push(hit);
+        match out {
+            Out::Cpu(pm) => {
+                let [lx, ly, rx, ry] = snap(visible, scale);
+                let Some(mut layer) = Pixmap::new((rx - lx).max(1.0) as u32, (ry - ly).max(1.0) as u32) else { return };
+                let shift = (lx / scale, ly / scale);
+                let mut inner = Vec::new();
+                paint_node(
+                    ui,
+                    tree,
+                    node,
+                    el,
+                    (origin.0 - shift.0, origin.1 - shift.1),
+                    [clip[0] - shift.0, clip[1] - shift.1, clip[2] - shift.0, clip[3] - shift.1],
+                    scale,
+                    1.0,
+                    true,
+                    hovered,
+                    &mut Out::Cpu(&mut layer.as_mut()),
+                    &mut inner,
+                    false,
+                );
+                for mut hit in inner {
+                    hit.rect = [hit.rect[0] + lx, hit.rect[1] + ly, hit.rect[2] + lx, hit.rect[3] + ly];
+                    hits.push(hit);
+                }
+                let paint = PixmapPaint { opacity: inherited * el.opacity, ..PixmapPaint::default() };
+                pm.draw_pixmap(lx as i32, ly as i32, layer.as_ref(), &paint, Transform::identity(), None);
+            }
+            Out::Gpu(scene) => {
+                scene.push_layer(snap(visible, scale), inherited * el.opacity);
+                paint_node(ui, tree, node, el, origin, clip, scale, 1.0, true, hovered, &mut Out::Gpu(&mut **scene), hits, false);
+                scene.pop_layer();
+            }
         }
-        let paint = PixmapPaint { opacity: inherited * el.opacity, ..PixmapPaint::default() };
-        pm.draw_pixmap(lx as i32, ly as i32, layer.as_ref(), &paint, Transform::identity(), None);
         return;
     }
     let is_hovered = el.action.is_some() && el.action.as_ref() == hovered;
 
-    if let Some((dy, blur, strength)) = el.shadow {
+    if let (Some((dy, blur, strength)), Some(_)) = (el.shadow, el.glass) {
+        // Glass is redrawn whenever what is under it scrolls, so its shadow is the cheap kind.
+        match out {
+            Out::Cpu(pm) => soft_shadow(&mut ui.shadow, pm, rect, clip, el.radius, dy, blur, strength * opacity, scale),
+            Out::Gpu(scene) => scene.soft_shadow(rect, clip, el.radius, dy, blur, strength * opacity, scale),
+        }
+    } else if let Some((dy, blur, strength)) = el.shadow {
         // Stacked rings, each a little larger and fainter: a blur without a blur pass.
         const STEPS: usize = 8;
         for i in (0..STEPS).rev() {
             let grow = blur * (i as f32 + 1.0) / STEPS as f32 / 2.0;
             let ring = [rect[0] - grow, rect[1] - grow + dy, rect[2] + grow, rect[3] + grow + dy];
-            fill_rect(pm, ring, clip, el.radius + grow, Rgba::rgb8(0, 0, 0).alpha(strength * opacity / STEPS as f32), scale);
+            out.fill(ring, clip, el.radius + grow, Rgba::rgb8(0, 0, 0).alpha(strength * opacity / STEPS as f32), scale);
+        }
+    }
+    if let Some(blur) = el.glass {
+        match out {
+            Out::Cpu(pm) => frost(pm, rect, clip, el.radius, blur, scale),
+            Out::Gpu(scene) => scene.frost(rect, clip, el.radius, blur, scale),
         }
     }
     let fill = if is_hovered { el.hover_bg.or(el.bg) } else { el.bg };
     if let Some(color) = fill {
-        fill_rect(pm, rect, clip, el.radius, color.alpha(opacity), scale);
+        out.fill(rect, clip, el.radius, color.alpha(opacity), scale);
     }
     if let Some(color) = el.border_color {
         let b = layout.border;
         let color = color.alpha(opacity);
         if el.radius > 0.0 && b.top > 0.0 && b.top == b.bottom && b.left == b.top && b.right == b.top {
-            stroke_rounded(pm, rect, clip, el.radius, b.top, color, scale);
+            out.stroke(rect, clip, el.radius, b.top, color, scale);
         } else {
-            if b.top > 0.0 { fill_rect(pm, [x, y, x + w, y + b.top], clip, 0.0, color, scale) }
-            if b.bottom > 0.0 { fill_rect(pm, [x, y + h - b.bottom, x + w, y + h], clip, 0.0, color, scale) }
-            if b.left > 0.0 { fill_rect(pm, [x, y, x + b.left, y + h], clip, 0.0, color, scale) }
-            if b.right > 0.0 { fill_rect(pm, [x + w - b.right, y, x + w, y + h], clip, 0.0, color, scale) }
+            if b.top > 0.0 { out.fill([x, y, x + w, y + b.top], clip, 0.0, color, scale) }
+            if b.bottom > 0.0 { out.fill([x, y + h - b.bottom, x + w, y + h], clip, 0.0, color, scale) }
+            if b.left > 0.0 { out.fill([x, y, x + b.left, y + h], clip, 0.0, color, scale) }
+            if b.right > 0.0 { out.fill([x + w - b.right, y, x + w, y + h], clip, 0.0, color, scale) }
         }
     }
 
@@ -869,7 +912,7 @@ fn paint_one<A: Clone + PartialEq>(
             let available = (content[2] - content[0]) * scale;
             let shown = ui.text.fit(text, &scaled, available);
             let device_clip = intersect(content, clip).map(|v| v * scale);
-            ui.text.draw(pm, &shown, &scaled, content[0] * scale, content[1] * scale, device_clip);
+            out.text(&mut ui.text, &shown, &scaled, content[0] * scale, content[1] * scale, device_clip);
         }
         Kind::Wrapped { text, style } => {
             let mut scaled = style.clone();
@@ -881,37 +924,52 @@ fn paint_one<A: Clone + PartialEq>(
             let width = content[2] - content[0];
             for (i, line) in lines.iter().enumerate() {
                 let inset = if el.text_center { ((width - ui.text.width(line, style)) / 2.0).max(0.0) } else { 0.0 };
-                ui.text.draw(pm, line, &scaled, (content[0] + inset) * scale, (content[1] + i as f32 * style.line_height) * scale, device_clip);
+                out.text(&mut ui.text, line, &scaled, (content[0] + inset) * scale, (content[1] + i as f32 * style.line_height) * scale, device_clip);
             }
         }
         Kind::Icon { name, size, color, filled } => {
             let px = (size * scale).round() as u32;
             // `loader2` is only ever drawn spinning (`animate-spin`).
             let spin = if *name == "loader2" { ui.spin } else { 0.0 };
-            if let Some(pixmap) = ui.icons.get(name, px, color.alpha(opacity), *filled) {
-                if spin != 0.0 {
-                    let device_clip = clip.map(|v| v * scale);
-                    let (x, y) = ((content[0] * scale).round(), (content[1] * scale).round());
-                    let (w, h) = (pixmap.width() as f32, pixmap.height() as f32);
-                    if x >= device_clip[0] && y >= device_clip[1] && x + w <= device_clip[2] && y + h <= device_clip[3] {
-                        let transform = Transform::from_rotate_at(spin, x + w / 2.0, y + h / 2.0).pre_translate(x, y);
-                        let paint = PixmapPaint { quality: resvg::tiny_skia::FilterQuality::Bilinear, ..PixmapPaint::default() };
-                        pm.draw_pixmap(0, 0, pixmap.as_ref(), &paint, transform, None);
+            let color = color.alpha(opacity);
+            if let Some(pixmap) = ui.icons.get(name, px, color, *filled) {
+                match out {
+                    Out::Cpu(pm) => {
+                        if spin != 0.0 {
+                            let device_clip = clip.map(|v| v * scale);
+                            let (x, y) = ((content[0] * scale).round(), (content[1] * scale).round());
+                            let (w, h) = (pixmap.width() as f32, pixmap.height() as f32);
+                            if x >= device_clip[0] && y >= device_clip[1] && x + w <= device_clip[2] && y + h <= device_clip[3] {
+                                let transform = Transform::from_rotate_at(spin, x + w / 2.0, y + h / 2.0).pre_translate(x, y);
+                                let paint = PixmapPaint { quality: resvg::tiny_skia::FilterQuality::Bilinear, ..PixmapPaint::default() };
+                                pm.draw_pixmap(0, 0, pixmap.as_ref(), &paint, transform, None);
+                            }
+                        } else {
+                            draw_pixmap(pm, pixmap, content[0] * scale, content[1] * scale, clip.map(|v| v * scale));
+                        }
                     }
-                } else {
-                    draw_pixmap(pm, pixmap, content[0] * scale, content[1] * scale, clip.map(|v| v * scale));
+                    Out::Gpu(scene) => {
+                        use std::hash::{Hash, Hasher};
+                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                        ("icon", name, px, color.to_u8(), *filled).hash(&mut hasher);
+                        scene.icon(hasher.finish(), pixmap, content[0] * scale, content[1] * scale, spin, clip.map(|v| v * scale));
+                    }
                 }
             }
             if *name == "loader2" {
                 ui.spinning = true;
             }
         }
-        Kind::Image(pixmap) => {
-            draw_pixmap(pm, pixmap, content[0] * scale, content[1] * scale, clip.map(|v| v * scale));
-        }
-        Kind::Paint(painter) => paint_clipped(pm, painter, content, clip, scale),
-        Kind::Input(field) => paint_input(ui, pm, field, content, clip, scale, opacity),
-        Kind::Area(field, scroll) => paint_area(ui, pm, field, *scroll, content, clip, scale, opacity),
+        Kind::Image(pixmap) => match out {
+            Out::Cpu(pm) => draw_pixmap(pm, pixmap, content[0] * scale, content[1] * scale, clip.map(|v| v * scale)),
+            Out::Gpu(scene) => scene.image(pixmap, content[0] * scale, content[1] * scale, clip.map(|v| v * scale)),
+        },
+        Kind::Paint(painter) => match out {
+            Out::Cpu(pm) => paint_clipped(pm, painter, content, clip, scale),
+            Out::Gpu(scene) => paint_clipped_gpu(scene, painter, content, clip, scale),
+        },
+        Kind::Input(field) => paint_input(ui, out, field, content, clip, scale, opacity),
+        Kind::Area(field, scroll) => paint_area(ui, out, field, *scroll, content, clip, scale, opacity),
     }
 
     if let Some(action) = &el.action {
@@ -933,17 +991,32 @@ fn paint_one<A: Clone + PartialEq>(
         let viewport = content[3] - content[1] + layout.padding.top + layout.padding.bottom;
         if extent > viewport + 0.5 {
             let track = [x, y, x + w, y + h].map(|v| v * scale);
-            scrollbar_v(pm, track, extent, viewport, el.scroll_y, color, scale);
+            match out {
+                Out::Cpu(pm) => scrollbar_v(pm, track, extent, viewport, el.scroll_y, color, scale),
+                Out::Gpu(scene) => {
+                    let whole = scene.whole();
+                    let strip = [track[2] - 10.0 * scale, track[1], track[2], track[3]];
+                    let offset = el.scroll_y;
+                    scene.raster(strip, whole, |pm, ox, oy| scrollbar_v(pm, [track[0] - ox, track[1] - oy, track[2] - ox, track[3] - oy], extent, viewport, offset, color, scale));
+                }
+            }
             if let Some(key) = el.scroll_key {
                 bar = Some(Bar { key, horizontal: false, track, visible: visible.map(|v| v * scale), content: extent, viewport, z: 0 });
             }
         }
     }
     for (child, child_el) in ids.iter().copied().zip(el.children.iter()) {
-        paint_node(ui, tree, child, child_el, child_origin, child_clip, scale, opacity, false, hovered, pm, hits, record);
+        paint_node(ui, tree, child, child_el, child_origin, child_clip, scale, opacity, false, hovered, out, hits, record);
     }
     if let Some(painter) = &el.overlay {
-        painter(pm, content.map(|v| v * scale), scale);
+        let r = content.map(|v| v * scale);
+        match out {
+            Out::Cpu(pm) => painter(pm, r, scale),
+            Out::Gpu(scene) => {
+                let whole = scene.whole();
+                scene.raster(r, whole, |pm, ox, oy| painter(pm, [r[0] - ox, r[1] - oy, r[2] - ox, r[3] - oy], scale));
+            }
+        }
     }
     // After the children, so that a press on a bar beats what it is drawn over, and loses
     // to anything drawn later over both (a dialog's backdrop).
@@ -952,7 +1025,8 @@ fn paint_one<A: Clone + PartialEq>(
             ui.bars.push(Bar { z: hits.len(), ..bar });
         }
         for spec in &el.bars {
-            let r = content.map(|v| v * scale);
+            let mut r = content.map(|v| v * scale);
+            r[3] -= el.bars_short * scale;
             let inset = spec.inset * scale;
             let track = if spec.horizontal { [r[0], r[1], r[2] - inset, r[3]] } else { [r[0], r[1], r[2], r[3] - inset] };
             if spec.content > spec.viewport {
@@ -963,9 +1037,65 @@ fn paint_one<A: Clone + PartialEq>(
     }
 }
 
+/// Where a walk paints: into pixels, or into a scene the graphics card draws.
+pub enum Out<'a, 'b> {
+    Cpu(&'a mut PixmapMut<'b>),
+    Gpu(&'a mut super::gpu::Scene),
+}
+
+impl Out<'_, '_> {
+    fn fill(&mut self, r: [f32; 4], clip: [f32; 4], radius: f32, color: Rgba, scale: f32) {
+        match self {
+            Out::Cpu(pm) => fill_rect(pm, r, clip, radius, color, scale),
+            Out::Gpu(scene) => scene.fill_rect(r, clip, radius, color, scale),
+        }
+    }
+
+    fn stroke(&mut self, r: [f32; 4], clip: [f32; 4], radius: f32, width: f32, color: Rgba, scale: f32) {
+        match self {
+            Out::Cpu(pm) => stroke_rounded(pm, r, clip, radius, width, color, scale),
+            Out::Gpu(scene) => scene.stroke_rounded(r, clip, radius, width, color, scale),
+        }
+    }
+
+    /// One line of text, as `Text::draw` draws it.
+    fn text(&mut self, engine: &mut Text, text: &str, style: &TextStyle, x: f32, y: f32, clip: [f32; 4]) {
+        match self {
+            Out::Cpu(pm) => engine.draw(pm, text, style, x, y, clip),
+            Out::Gpu(scene) => engine.glyphs(text, style, x, y, |key, g, gx, gy| scene.glyph(key, g.width.max(0) as u32, g.height.max(0) as u32, &g.rgb, gx, gy, style.color, clip)),
+        }
+    }
+}
+
+/// `paint_clipped` for the GPU: the painter draws into a pixmap of its own, shown within the
+/// part of the clip it would have been copied out of.
+fn paint_clipped_gpu(scene: &mut super::gpu::Scene, painter: &Painter, content: [f32; 4], clip: [f32; 4], scale: f32) {
+    let r = content.map(|v| v * scale);
+    let c = clip.map(|v| v * scale);
+    if r[2] <= c[0] || r[0] >= c[2] || r[3] <= c[1] || r[1] >= c[3] {
+        return;
+    }
+    let inside = r[0] >= c[0] - 0.5 && r[1] >= c[1] - 0.5 && r[2] <= c[2] + 0.5 && r[3] <= c[3] + 0.5;
+    let bounds = if inside { scene.whole() } else { [c[0].ceil(), c[1].ceil(), c[2].floor(), c[3].floor()] };
+    scene.raster(r, bounds, |pm, ox, oy| painter(pm, [r[0] - ox, r[1] - oy, r[2] - ox, r[3] - oy], scale));
+}
+
+/// `render`, recording a scene for the graphics card instead of painting pixels.
+pub fn render_scene<A: Clone + PartialEq>(ui: &mut Ui, root: &El<A>, scene: &mut super::gpu::Scene, scale: f32, hovered: Option<&A>) -> Vec<Hit<A>> {
+    let (width, height) = (scene.w as f32 / scale, scene.h as f32 / scale);
+    let (tree, root_id) = layout(ui, root, width, height);
+    ui.backdrops.clear();
+    ui.bars.clear();
+    ui.spinning = false;
+    let mut hits = Vec::new();
+    let clip = [0.0, 0.0, width, height];
+    paint_node(ui, &tree, root_id, root, (0.0, 0.0), clip, scale, 1.0, false, hovered, &mut Out::Gpu(scene), &mut hits, true);
+    hits
+}
+
 /// Whether an element puts anything on screen of its own, rather than only holding others.
 fn draws<A>(el: &El<A>) -> bool {
-    !matches!(el.kind, Kind::Box) || el.bg.is_some_and(|c| c.a > 0.0) || el.border_color.is_some() || el.overlay.is_some() || el.shadow.is_some() || el.scrollbar.is_some()
+    !matches!(el.kind, Kind::Box) || el.bg.is_some_and(|c| c.a > 0.0) || el.border_color.is_some() || el.overlay.is_some() || el.shadow.is_some() || el.scrollbar.is_some() || el.glass.is_some()
 }
 
 fn intersect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
@@ -1037,6 +1167,214 @@ fn stroke_rounded(pm: &mut PixmapMut, r: [f32; 4], clip: [f32; 4], radius: f32, 
     } else {
         // Half scrolled out of view, the part still in view keeps its border.
         cut(pm, r, clip, scale, |target, shift| target.stroke_path(&path, &paint, &stroke, shift, None));
+    }
+}
+
+/// Frosted glass over `r`: the pixels already under it (where it is in view) blurred and drawn
+/// back through its rounded shape. Blurred at a quarter of the resolution each way and scaled
+/// back up smoothly - a blur keeps no detail a quarter-size copy has lost, and it is sixteen
+/// times fewer pixels: at Retina the panel took 40ms of a full frame at full size and a few at
+/// this one. Three box blurs in a row come within a few percent of a Gaussian, and cost the same
+/// at any radius. Only full frames pay for it: the animation frames repaint the live parts over
+/// the backdrop recorded after it.
+fn frost(pm: &mut PixmapMut, r: [f32; 4], clip: [f32; 4], radius: f32, blur: f32, scale: f32) {
+    const DOWN: u32 = 4;
+    let v = intersect(r, clip).map(|x| x * scale);
+    let x0 = v[0].floor().max(0.0) as u32;
+    let y0 = v[1].floor().max(0.0) as u32;
+    let x1 = (v[2].ceil() as u32).min(pm.width());
+    let y1 = (v[3].ceil() as u32).min(pm.height());
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let (w, h) = (x1 - x0, y1 - y0);
+    let (sw, sh) = (w.div_ceil(DOWN), h.div_ceil(DOWN));
+    // Each small pixel the average of the block it stands for.
+    let stride = pm.width() as usize;
+    let data = pm.data_mut();
+    let mut small = vec![0u8; (sw * sh * 4) as usize];
+    let mut sums = vec![0u32; (sw * 4) as usize];
+    for sy in 0..sh {
+        sums.iter_mut().for_each(|v| *v = 0);
+        let (top, bottom) = (y0 + sy * DOWN, (y0 + sy * DOWN + DOWN).min(y1));
+        for y in top..bottom {
+            let row = &data[(y as usize * stride + x0 as usize) * 4..(y as usize * stride + x1 as usize) * 4];
+            for (x, px) in row.chunks_exact(4).enumerate() {
+                let at = (x / DOWN as usize) * 4;
+                for c in 0..4 {
+                    sums[at + c] += px[c] as u32;
+                }
+            }
+        }
+        for sx in 0..sw {
+            let cols = (w - sx * DOWN).min(DOWN);
+            let count = cols * (bottom - top);
+            for c in 0..4 {
+                small[((sy * sw + sx) * 4) as usize + c] = (sums[(sx * 4) as usize + c] / count.max(1)) as u8;
+            }
+        }
+    }
+    let pass = ((blur * scale) / DOWN as f32 / 3.0).round().max(1.0) as usize;
+    for _ in 0..3 {
+        box_blur(&mut small, sw as usize, sh as usize, pass, true);
+        box_blur(&mut small, sw as usize, sh as usize, pass, false);
+    }
+    // Back up to full size and into the rounded shape, by hand: bilinear between the four
+    // nearest small pixels, as a Pattern with a 4x transform samples them, and the corners'
+    // arcs anti-aliased by their distance from the centre. tiny-skia's pattern pipeline was
+    // most of the glass's cost, being general where this is one fixed case: every pixel under
+    // the frame's background fill is opaque, so the blend is a straight mix by coverage.
+    let shape = snap(r, scale);
+    let rad = (radius * scale).min((shape[2] - shape[0]) / 2.0).min((shape[3] - shape[1]) / 2.0).max(0.0);
+    let taps = |n: u32, small: u32| -> Vec<(usize, usize, u32)> {
+        (0..n)
+            .map(|i| {
+                let u = ((i as f32 + 0.5) / DOWN as f32 - 0.5).max(0.0);
+                let a = (u.floor() as usize).min(small as usize - 1);
+                let b = (a + 1).min(small as usize - 1);
+                (a, b, (((u - a as f32) * 256.0) as u32).min(256))
+            })
+            .collect()
+    };
+    let (across, down) = (taps(w, sw), taps(h, sh));
+    let row_len = (sw * 4) as usize;
+    let mut line = vec![0u32; row_len];
+    for (ly, &(a, b, fy)) in down.iter().enumerate() {
+        let y = y0 + ly as u32;
+        let cy = y as f32 + 0.5;
+        if cy < shape[1] || cy > shape[3] {
+            continue;
+        }
+        let (ra, rb) = (&small[a * row_len..(a + 1) * row_len], &small[b * row_len..(b + 1) * row_len]);
+        for k in 0..row_len {
+            line[k] = ra[k] as u32 * (256 - fy) + rb[k] as u32 * fy;
+        }
+        // How far into a corner's band this row is; zero along the straight sides.
+        let dy = (shape[1] + rad - cy).max(cy - (shape[3] - rad)).max(0.0);
+        let row = &mut data[(y as usize * stride + x0 as usize) * 4..(y as usize * stride + x1 as usize) * 4];
+        for (lx, px) in row.chunks_exact_mut(4).enumerate() {
+            let cx = (x0 + lx as u32) as f32 + 0.5;
+            if cx < shape[0] || cx > shape[2] {
+                continue;
+            }
+            let mut cover = 256u32;
+            if dy > 0.0 {
+                let dx = (shape[0] + rad - cx).max(cx - (shape[2] - rad));
+                if dx > 0.0 {
+                    let edge = rad - (dx * dx + dy * dy).sqrt() + 0.5;
+                    if edge <= 0.0 {
+                        continue;
+                    }
+                    cover = (edge.min(1.0) * 256.0) as u32;
+                }
+            }
+            let (a, b, fx) = across[lx];
+            for c in 0..4 {
+                let v = (line[a * 4 + c] * (256 - fx) + line[b * 4 + c] * fx) >> 16;
+                let d = px[c] as u32;
+                px[c] = if cover >= 256 { v as u8 } else { ((d * (256 - cover) + v * cover) >> 8) as u8 };
+            }
+        }
+    }
+}
+
+/// The shadow under a glass panel, kept between frames at full size as an alpha mask. It
+/// depends only on the panel's size, so a scroll or the panel sliding into view reuses it.
+pub struct ShadowMask {
+    key: [u32; 8],
+    w: u32,
+    h: u32,
+    alpha: Vec<u8>,
+}
+
+/// A drop shadow for `r`: the shape drawn once at a quarter of the resolution, blurred, scaled
+/// up to an alpha mask that is kept while the panel keeps its size, and laid over what is
+/// already drawn by darkening it - black at the mask's alpha, which is all the shadow is. The
+/// stacked rings the other shadows use are eight anti-aliased fills the size of the box; under
+/// a panel redrawn as the list scrolls beneath it they took 25ms of a Retina frame. Scaling
+/// the small copy up through a Pattern every frame still cost more than the glass itself.
+#[allow(clippy::too_many_arguments)]
+fn soft_shadow(cache: &mut Option<ShadowMask>, pm: &mut PixmapMut, r: [f32; 4], clip: [f32; 4], radius: f32, dy: f32, blur: f32, strength: f32, scale: f32) {
+    const DOWN: f32 = 4.0;
+    let pad = blur;
+    let outer = [r[0] - pad, r[1] - pad + dy, r[2] + pad, r[3] + pad + dy];
+    let (w, h) = (((outer[2] - outer[0]) * scale).ceil().max(1.0) as u32, ((outer[3] - outer[1]) * scale).ceil().max(1.0) as u32);
+    let key = [w, h, (r[2] - r[0]).to_bits(), (r[3] - r[1]).to_bits(), radius.to_bits(), blur.to_bits(), strength.to_bits(), scale.to_bits()];
+    if cache.as_ref().is_none_or(|m| m.key != key) {
+        let k = scale / DOWN;
+        let (sw, sh) = (((outer[2] - outer[0]) * k).ceil().max(1.0) as u32, ((outer[3] - outer[1]) * k).ceil().max(1.0) as u32);
+        let Some(mut small) = Pixmap::new(sw, sh) else { return };
+        let shape = [pad * k, pad * k, (pad + r[2] - r[0]) * k, (pad + r[3] - r[1]) * k];
+        if let Some(path) = rounded_path(shape, radius * k) {
+            let mut paint = Paint::default();
+            paint.set_color(Rgba::rgb8(0, 0, 0).alpha(strength).skia());
+            paint.anti_alias = true;
+            small.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+        let pass = ((blur / 2.0) * k / 3.0).round().max(1.0) as usize;
+        for _ in 0..3 {
+            box_blur(small.data_mut(), sw as usize, sh as usize, pass, true);
+            box_blur(small.data_mut(), sw as usize, sh as usize, pass, false);
+        }
+        let Some(mut full) = Pixmap::new(w, h) else { return };
+        let mut paint = Paint::default();
+        paint.shader = Pattern::new(small.as_ref(), SpreadMode::Pad, FilterQuality::Bilinear, 1.0, Transform::from_scale(DOWN, DOWN));
+        if let Some(area) = SkRect::from_xywh(0.0, 0.0, w as f32, h as f32) {
+            full.fill_rect(area, &paint, Transform::identity(), None);
+        }
+        let alpha = full.data().chunks_exact(4).map(|px| px[3]).collect();
+        *cache = Some(ShadowMask { key, w, h, alpha });
+    }
+    let Some(mask) = cache.as_ref() else { return };
+    // Whole device pixels: half a pixel either way is lost in a blur this wide.
+    let (ox, oy) = ((outer[0] * scale).round() as i64, (outer[1] * scale).round() as i64);
+    let reach = intersect(outer, clip).map(|v| v * scale);
+    let fx0 = (reach[0].floor() as i64).max(ox).max(0);
+    let fy0 = (reach[1].floor() as i64).max(oy).max(0);
+    let fx1 = (reach[2].ceil() as i64).min(ox + mask.w as i64).min(pm.width() as i64);
+    let fy1 = (reach[3].ceil() as i64).min(oy + mask.h as i64).min(pm.height() as i64);
+    if fx1 <= fx0 || fy1 <= fy0 {
+        return;
+    }
+    let stride = pm.width() as usize;
+    let data = pm.data_mut();
+    for y in fy0..fy1 {
+        let m = &mask.alpha[((y - oy) as usize * mask.w as usize + (fx0 - ox) as usize)..][..(fx1 - fx0) as usize];
+        let row = &mut data[(y as usize * stride + fx0 as usize) * 4..(y as usize * stride + fx1 as usize) * 4];
+        for (px, &a) in row.chunks_exact_mut(4).zip(m) {
+            if a == 0 {
+                continue;
+            }
+            // Premultiplied source-over with black: colour scaled down, alpha topped up.
+            let keep = 255 - a as u32;
+            px[0] = ((px[0] as u32 * keep + 127) / 255) as u8;
+            px[1] = ((px[1] as u32 * keep + 127) / 255) as u8;
+            px[2] = ((px[2] as u32 * keep + 127) / 255) as u8;
+            px[3] = (a as u32 + (px[3] as u32 * keep + 127) / 255) as u8;
+        }
+    }
+}
+
+/// One box blur of premultiplied RGBA, along rows or down columns, edges held: a running sum,
+/// so each pixel costs the same whatever the radius.
+fn box_blur(pixels: &mut [u8], w: usize, h: usize, radius: usize, horizontal: bool) {
+    let (lines, len, step, stride) = if horizontal { (h, w, 4, w * 4) } else { (w, h, w * 4, 4) };
+    let span = (2 * radius + 1) as u32;
+    let mut line = vec![0u8; len * 4];
+    for l in 0..lines {
+        let base = l * stride;
+        for i in 0..len {
+            line[i * 4..i * 4 + 4].copy_from_slice(&pixels[base + i * step..base + i * step + 4]);
+        }
+        let at = |i: isize, c: usize| line[(i.clamp(0, len as isize - 1) as usize) * 4 + c] as u32;
+        for c in 0..4 {
+            let mut sum: u32 = (-(radius as isize)..=radius as isize).map(|i| at(i, c)).sum();
+            for i in 0..len {
+                pixels[base + i * step + c] = (sum / span) as u8;
+                sum += at(i as isize + radius as isize + 1, c);
+                sum -= at(i as isize - radius as isize, c);
+            }
+        }
     }
 }
 
@@ -1235,7 +1573,7 @@ fn arrow_mark(pm: &mut PixmapMut, cx: f32, cy: f32, direction: u8, color: Rgba, 
 /// An `<input>`'s line: the selection behind the text, the text scrolled so the caret stays in
 /// view, and a 1px caret - or the placeholder when there is nothing typed.
 #[allow(clippy::too_many_arguments)]
-fn paint_area(ui: &mut Ui, pm: &mut PixmapMut, field: &Field, scroll: f32, content: [f32; 4], clip: [f32; 4], scale: f32, opacity: f32) {
+fn paint_area(ui: &mut Ui, out: &mut Out, field: &Field, scroll: f32, content: [f32; 4], clip: [f32; 4], scale: f32, opacity: f32) {
     let clip = intersect(content, clip);
     let device_clip = clip.map(|v| v * scale);
     let mut style = field.style.clone();
@@ -1246,7 +1584,7 @@ fn paint_area(ui: &mut Ui, pm: &mut PixmapMut, field: &Field, scroll: f32, conte
     if field.value.is_empty() {
         let mut placeholder = style.clone();
         placeholder.color = field.placeholder_color.alpha(opacity);
-        ui.text.draw(pm, &field.placeholder, &placeholder, content[0] * scale, content[1] * scale, device_clip);
+        out.text(&mut ui.text, &field.placeholder, &placeholder, content[0] * scale, content[1] * scale, device_clip);
     }
     let lines = area_lines(&mut ui.text, &field.value, &field.style, content[2] - content[0]);
     let (lo, hi) = (field.caret.min(field.anchor), field.caret.max(field.anchor));
@@ -1258,20 +1596,20 @@ fn paint_area(ui: &mut Ui, pm: &mut PixmapMut, field: &Field, scroll: f32, conte
         let x_of = |ui: &mut Ui, at: usize| ui.text.width(&field.value[from..at.clamp(from, to)], &field.style);
         if field.focused && lo != hi && hi >= from && lo <= to {
             let (a, b) = (x_of(ui, lo.max(from)), x_of(ui, hi.min(to)) + if hi > to { 4.0 } else { 0.0 });
-            fill_rect(pm, [content[0] + a, top, content[0] + b, top + lh], clip, 0.0, field.selection.alpha(opacity), scale);
+            out.fill([content[0] + a, top, content[0] + b, top + lh], clip, 0.0, field.selection.alpha(opacity), scale);
         }
-        ui.text.draw(pm, &field.value[from..to], &style, content[0] * scale, (top * scale).round(), device_clip);
+        out.text(&mut ui.text, &field.value[from..to], &style, content[0] * scale, (top * scale).round(), device_clip);
         // The caret belongs to the line it starts, except at the very end of a soft-wrapped one.
         let next_from = lines.get(i + 1).map(|l| l.0);
         let here = field.caret >= from && field.caret <= to && !(field.caret == to && next_from == Some(to) && to > from);
         if field.focused && here {
             let x = ((content[0] + x_of(ui, field.caret)) * scale).round() / scale;
-            fill_rect(pm, [x, top, x + 1.0 / scale, top + lh], clip, 0.0, field.style.color.alpha(opacity), scale);
+            out.fill([x, top, x + 1.0 / scale, top + lh], clip, 0.0, field.style.color.alpha(opacity), scale);
         }
     }
 }
 
-fn paint_input(ui: &mut Ui, pm: &mut PixmapMut, field: &Field, content: [f32; 4], clip: [f32; 4], scale: f32, opacity: f32) {
+fn paint_input(ui: &mut Ui, out: &mut Out, field: &Field, content: [f32; 4], clip: [f32; 4], scale: f32, opacity: f32) {
     let mut style = field.style.clone();
     style.size *= scale;
     style.line_height *= scale;
@@ -1284,7 +1622,7 @@ fn paint_input(ui: &mut Ui, pm: &mut PixmapMut, field: &Field, content: [f32; 4]
         let mut placeholder = style.clone();
         placeholder.color = field.placeholder_color.alpha(opacity);
         let shown = ui.text.fit(&field.placeholder, &placeholder, available);
-        ui.text.draw(pm, &shown, &placeholder, left, top, device_clip);
+        out.text(&mut ui.text, &shown, &placeholder, left, top, device_clip);
     } else {
         let at = |ui: &mut Ui, offset: usize| {
             let offset = offset.min(field.value.len());
@@ -1296,18 +1634,18 @@ fn paint_input(ui: &mut Ui, pm: &mut PixmapMut, field: &Field, content: [f32; 4]
         let shift = (caret - available + scale).max(0.0);
         if field.focused && field.caret != field.anchor {
             let (from, to) = (caret.min(anchor) - shift, caret.max(anchor) - shift);
-            fill_rect(pm, [(left + from) / scale, top / scale, (left + to) / scale, (top + style.line_height) / scale], clip, 0.0, field.selection.alpha(opacity), scale);
+            out.fill([(left + from) / scale, top / scale, (left + to) / scale, (top + style.line_height) / scale], clip, 0.0, field.selection.alpha(opacity), scale);
         }
-        ui.text.draw(pm, &field.value, &style, left - shift, top, device_clip);
+        out.text(&mut ui.text, &field.value, &style, left - shift, top, device_clip);
         if field.focused {
             let x = (left + caret - shift).round() / scale;
-            fill_rect(pm, [x, top / scale, x + 1.0 / scale, (top + style.line_height) / scale], clip, 0.0, field.style.color.alpha(opacity), scale);
+            out.fill([x, top / scale, x + 1.0 / scale, (top + style.line_height) / scale], clip, 0.0, field.style.color.alpha(opacity), scale);
         }
         return;
     }
     if field.focused {
         let x = left.round() / scale;
-        fill_rect(pm, [x, top / scale, x + 1.0 / scale, (top + style.line_height) / scale], clip, 0.0, field.style.color.alpha(opacity), scale);
+        out.fill([x, top / scale, x + 1.0 / scale, (top + style.line_height) / scale], clip, 0.0, field.style.color.alpha(opacity), scale);
     }
 }
 

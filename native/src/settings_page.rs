@@ -22,6 +22,11 @@ pub struct Values {
     pub random_skip_rated: bool,
     pub random_favour_unrated: bool,
     pub always_on_top: bool,
+    /// Hardware acceleration: the setting, and what this launch is actually drawing with -
+    /// the adapter's name when the card is, or why it could not be.
+    pub hardware_acceleration: bool,
+    pub gpu_running: Option<String>,
+    pub gpu_failed: Option<String>,
     pub show_stats: bool,
     pub system_file_icons: bool,
     /// Undo: how many operations are remembered, and how many are held now.
@@ -43,6 +48,8 @@ pub struct Values {
     pub share_library: bool,
     pub run_in_background: bool,
     pub remote_download_dir: Option<String>,
+    /// What the files played from other machines take up here.
+    pub remote_cache_bytes: u64,
     pub server: Option<crate::server::ServerState>,
     pub server_stats: Option<crate::server::Stats>,
     pub peers: Option<(crate::tailscale::Status, Vec<crate::server::Peer>)>,
@@ -157,7 +164,14 @@ fn remote(t: &Theme, v: &Values) -> El<Action> {
             switch(t, v.run_in_background, "runInBackground"),
         ));
     let copying = section(t, "Copying here", Some("Another machine's library is read-only, so this is always a copy."))
-        .child(row(t, "Copy files to", Some(v.remote_download_dir.as_deref().filter(|d| !d.is_empty()).unwrap_or("Not set yet.")), secondary(t, "Choose…", Action::SettingPick("remoteDownloadDir"))));
+        .child(row(t, "Copy files to", Some(v.remote_download_dir.as_deref().filter(|d| !d.is_empty()).unwrap_or("Not set yet.")), secondary(t, "Choose…", Action::SettingPick("remoteDownloadDir"))))
+        // Played files are downloaded whole and kept, so playing one again needs no network.
+        .child(row(
+            t,
+            "Played from other machines",
+            Some(&format!("{} kept here, up to {}. Playing one again needs no network.", size_label(v.remote_cache_bytes), size_label(crate::remote_cache::CAP))),
+            secondary(t, "Clear", Action::RemoteCacheClear),
+        ));
     let sync = section(t, "Settings", Some("The most recently changed settings win. Runs on launch too.")).child(row(
         t,
         "Take the newest settings",
@@ -454,6 +468,34 @@ fn row(t: &Theme, label: &str, hint: Option<&str>, control: El<Action>) -> El<Ac
         left = left.child(para(hint.to_string(), style(11.0, 400, t.muted_foreground.alpha(0.6))));
     }
     div().mt(8.0).items_center().justify_between().gap(12.0).child(left).child(control.shrink0_el())
+}
+
+/// Hardware acceleration: what it trades, what this launch is drawing with, and a restart
+/// when the switch and the running renderer disagree.
+fn hardware_row(t: &Theme, v: &Values) -> El<Action> {
+    let running = v.gpu_running.is_some();
+    let mut hint = String::from("Draws the window on your graphics card: smoother and nicer looking, but uses about 100MB more memory.");
+    if let Some(name) = &v.gpu_running {
+        hint.push_str(&format!(" Running on {name}."));
+    } else if let Some(why) = &v.gpu_failed {
+        hint.push_str(&format!(" Could not start: {why}. Drawing without it."));
+    }
+    let pending = v.hardware_acceleration != running && !(v.hardware_acceleration && v.gpu_failed.is_some());
+    if pending {
+        hint.push_str(" Applies after a restart.");
+    }
+    let restart = div()
+        .h(24.0)
+        .px(8.0)
+        .gap(6.0)
+        .items_center()
+        .rounded(6.0)
+        .border(t.border, 1.0)
+        .hover_bg(t.accent)
+        .on(Action::RestartApp)
+        .child(icon("rotate-ccw", 14.0, t.foreground))
+        .child(text("Restart now", style(12.0, 500, t.foreground)));
+    row(t, "Hardware acceleration", Some(hint.as_str()), div().items_center().gap(8.0).maybe(pending, |el| el.child(restart)).child(switch(t, v.hardware_acceleration, "hardwareAcceleration")))
 }
 
 /// `Switch`: a 32x18 track, `bg-primary` on and `bg-input` off, the knob riding inside it.
@@ -908,6 +950,7 @@ pub fn page(s: &State, t: &Theme, v: &Values) -> El<Action> {
         10 => col().child(
             section(t, "Window", None)
                 .child(row(t, "Pin on top", Some("Keep umakbang above other applications."), switch(t, v.always_on_top, "alwaysOnTop")))
+                .maybe(cfg!(windows), |el| el.child(hardware_row(t, v)))
                 .child(row(
                     t,
                     "Visualizers only",
@@ -1023,4 +1066,10 @@ impl Extra for El<Action> {
         self.style.flex_shrink = 0.0;
         self
     }
+}
+
+/// Bytes as a person reads them: MB below a gigabyte, GB to one place above it.
+pub fn size_label(bytes: u64) -> String {
+    let mb = bytes as f64 / 1024.0 / 1024.0;
+    if mb >= 1024.0 { format!("{:.1} GB", mb / 1024.0) } else { format!("{:.0} MB", mb) }
 }

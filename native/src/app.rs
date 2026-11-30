@@ -84,6 +84,20 @@ struct RowDrag {
     paths: Vec<PathBuf>,
     from: winit::dpi::PhysicalPosition<f64>,
     active: bool,
+    /// Where the rows would land if let go now, and what in the split's other half is lit to
+    /// say so: a folder row in it, or (`true`) the half as a whole. What is lit in the pane
+    /// being worked in and in the sidebar is `State::drop_over`, as before.
+    dest: Option<PathBuf>,
+    other_row: Option<Action>,
+    other_pane: bool,
+}
+
+/// What a drop target lights: something in the pane being worked in or the sidebar
+/// (`State::drop_over`), a folder row in the split's other half, or that half as a whole.
+enum Lit {
+    Here(Action),
+    OtherRow(Action),
+    OtherPane,
 }
 
 /// The loop's frame interval: 60fps, as `FRAME_MS` caps it.
@@ -198,6 +212,10 @@ pub struct App {
     window: Option<Rc<Window>>,
     screen: Option<crate::present::Screen>,
     pub frame: Option<Pixmap>,
+    /// The graphics card drawing the window, when hardware acceleration is on and it started;
+    /// otherwise `screen` and `frame` are the CPU's. And why it did not start, for Settings.
+    pub gpu: Option<crate::ui::gpu::Gpu>,
+    gpu_failed: Option<String>,
     pub hits: Vec<Hit<Action>>,
     hovered: Option<Action>,
     cursor: PhysicalPosition<f64>,
@@ -261,6 +279,16 @@ pub struct App {
     /// The other machines in the Devices section, and when to ask the tailnet about them again.
     pub(crate) devices: crate::devices::Devices,
     peers_at: Option<Instant>,
+    /// The next track's download, when it is on another machine: started while this one plays,
+    /// so moving on does not wait on the network.
+    prefetch: Option<crate::remote_cache::Prefetch>,
+    /// The floating player's slide: whether it is heading up, where it started from and when.
+    player_up: bool,
+    player_from: f32,
+    player_since: Instant,
+    /// Closed, and sinking: the track stays on the panel until it is out of view, so what slides
+    /// away is what was playing rather than an empty player.
+    player_closing: bool,
     /// Running in the background: the tray, what it says, whether the window is up, whether the
     /// first close has been explained, and whether this launch began windowless.
     tray: Option<crate::tray::Tray>,
@@ -372,6 +400,7 @@ impl App {
             pulse: 1.0,
             crumbs: Vec::new(),
             folder_status: None,
+            player_shown: 0.0,
             this_device: this_device_name(),
             folders: Vec::new(),
             files: Vec::new(),
@@ -406,7 +435,6 @@ impl App {
             quick_dirs: data.settings.quick_move.iter().map(|q| data.relative(&q.path)).collect(),
             view: View::Folder,
             analysing: HashSet::new(),
-            gone: HashSet::new(),
             settings_section: 0,
             stats: Default::default(),
             show_stats: data.settings.show_stats.unwrap_or(true),
@@ -422,6 +450,7 @@ impl App {
             no_library: data.settings.roots.is_empty(),
             reset_armed: data.settings.reset_on_launch,
             drop_over: None,
+            drop_pane: false,
             color_picker: None,
             mini_player: false,
             trimming: false,
@@ -491,6 +520,8 @@ impl App {
             window: None,
             screen: None,
             frame: None,
+            gpu: None,
+            gpu_failed: None,
             hits: Vec::new(),
             hovered: None,
             cursor: PhysicalPosition::new(0.0, 0.0),
@@ -532,6 +563,11 @@ impl App {
             peers: None,
             peers_busy: false,
             devices: crate::devices::Devices::default(),
+            prefetch: None,
+            player_up: false,
+            player_closing: false,
+            player_from: 0.0,
+            player_since: Instant::now() - Duration::from_secs(10),
             // Soon after launch, once the server has had its own look at the tailnet.
             peers_at: Some(Instant::now() + Duration::from_secs(2)),
             tray: None,
@@ -598,24 +634,11 @@ impl App {
         }
         self.state.crumbs = self.library.ancestry(id);
         self.state.folders = self.library.children(Some(id));
-        // The same folder read again: what has left it stays, faded, where it was. Only files
-        // of this folder itself, and only ones the disk confirms are gone - a search or a flat
-        // list holds rows from elsewhere that merely are not in this listing.
-        let again = self.state.view == View::Folder && self.state.folder.id == id;
-        let before = if again { std::mem::take(&mut self.state.files) } else { Vec::new() };
+        // Exactly what the folder holds, as Explorer lists it: a file that has gone is gone from
+        // the table too. It used to stay, faded, so a row could not move under the pointer; the
+        // selection now follows files rather than row numbers (`reselect`), which is what that
+        // was protecting.
         self.state.files = self.library.files(id);
-        if again {
-            let here: std::collections::HashSet<String> = self.state.files.iter().map(|f| f.path.clone()).collect();
-            self.state.gone.retain(|p| !here.contains(p));
-            for file in before {
-                if file.dir == folder.path && !here.contains(&file.path) && !std::path::Path::new(&file.path).exists() {
-                    self.state.gone.insert(file.path.clone());
-                    self.state.files.push(file);
-                }
-            }
-        } else {
-            self.state.gone.clear();
-        }
         // Sort is remembered per folder, falling back to the global one (`effectiveSort`).
         self.state.sort = self.data.settings.folder_sort.get(&folder.path).cloned().unwrap_or_else(|| Sort {
             key: self.data.settings.sort_key.clone().unwrap_or_else(|| "name".into()),
@@ -690,7 +713,6 @@ impl App {
         self.state.crumbs = self.devices.ancestry(id);
         self.state.folders = self.devices.children(id);
         self.state.files = self.devices.node(id).map(|n| n.files.clone()).unwrap_or_default();
-        self.state.gone.clear();
         // The global sort, since per-folder sorts are kept by a path in this library; the folder
         // read again keeps whatever was clicked while in it.
         if !again {
@@ -1798,7 +1820,7 @@ impl App {
                     return;
                 }
                 let height = self.window.as_ref().map(|w| w.inner_size().height as f32 / scale).unwrap_or(860.0);
-                let body = table::body_height(height, self.state.sizes.player);
+                let body = table::body_height(height, screen::player_cover(&self.state));
                 let max = (table::row_count(&self.state) as f32 * table::ROW - body).max(0.0);
                 let next = (self.state.scroll + lines).clamp(0.0, max);
                 if next != self.state.scroll {
@@ -1817,9 +1839,15 @@ impl App {
             let (left, right) = screen::pane_widths(middle, split.ratio);
             let (width, x) = if split.second_active { (left, self.state.sizes.sidebar) } else { (right, self.state.sizes.sidebar + left + 1.0) };
             self.swap_panes();
+            // What a drag would land on over there, lit in that half's own terms.
+            let (row, pane) = self.row_drag.as_ref().map_or((None, false), |d| (d.other_row.clone(), d.other_pane));
+            let here = std::mem::replace(&mut self.state.drop_over, row);
+            self.state.drop_pane = pane;
             other = Some(screen::explorer_pane(&self.state, &self.theme, viewport.1, width, false));
+            self.state.drop_over = here;
+            self.state.drop_pane = false;
             self.swap_panes();
-            self.inactive_rect = Some([x, 38.0, x + width, viewport.1 - self.state.sizes.player]);
+            self.inactive_rect = Some([x, 38.0, x + width, viewport.1 - screen::player_cover(&self.state)]);
         }
         screen::build(&self.state, &self.theme, viewport, other)
     }
@@ -1858,6 +1886,22 @@ impl App {
 
     /// Hands over to the staged version, which replaces this one and starts again with the
     /// same arguments - a login launch stays a login launch.
+    /// Starts a new copy of umakbang and quits this one: what applies a setting read at launch.
+    /// The new copy waits for this one to have gone (`--after`), since only one runs at a time.
+    fn restart(&mut self, event_loop: &ActiveEventLoop) {
+        let mut args = self.launch_args.clone();
+        if !self.window_open.load(std::sync::atomic::Ordering::Relaxed) {
+            args.push("--background".into());
+        }
+        args.push("--after".into());
+        args.push(std::process::id().to_string());
+        self.flush_doc();
+        match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(&args).spawn()) {
+            Ok(_) => event_loop.exit(),
+            Err(e) => self.notify(format!("umakbang could not restart itself ({e}). Close and open it again.")),
+        }
+    }
+
     fn restart_to_update(&mut self, event_loop: &ActiveEventLoop) {
         let mut args = self.launch_args.clone();
         if !self.window_open.load(std::sync::atomic::Ordering::Relaxed) {
@@ -2083,11 +2127,10 @@ impl App {
             self.state.total_files = self.library.total_files();
             self.rebuild_tree();
             if !self.state.searching && !self.state.view.is_page() {
-                let (view, scroll, selection, focus) = (self.state.view, self.state.scroll, self.state.selection.clone(), self.state.focus);
+                let (view, scroll, picked) = (self.state.view, self.state.scroll, self.picked());
                 self.show_view(view);
                 self.state.scroll = scroll;
-                self.state.selection = selection;
-                self.state.focus = focus;
+                self.reselect(picked);
             }
             self.redraw();
         }
@@ -2128,11 +2171,11 @@ impl App {
         let Some(index) = self.state.tour.as_ref().map(|t| t.index) else { return };
         let target = match crate::tour::STEPS[index].target {
             "sidebar" => Some([0.0, 38.0, z.sidebar, h]),
-            "table" => Some([z.sidebar, 38.0, w - z.panel, h - z.player]),
+            "table" => Some([z.sidebar, 38.0, w - z.panel, h - screen::player_cover(&self.state)]),
             "search" => hit(&Action::Search),
             "tags" => self.ui.scroll_rects.get("tags").copied(),
             "random" => hit(&Action::Tool("dices")),
-            "transport" => Some([z.sidebar, h - z.player, w - z.panel, h]),
+            "transport" => Some([z.sidebar + screen::PLAYER_MARGIN, h - screen::PLAYER_MARGIN - z.player, w - z.panel - screen::PLAYER_MARGIN, h - screen::PLAYER_MARGIN]),
             "settings" => hit(&Action::Tool("settings")),
             _ => None,
         };
@@ -2798,7 +2841,7 @@ impl App {
             field: crate::screen::SearchBox { value: name, caret: stem_end, anchor: 0, focused: true },
             error: None,
             x: (w - self.state.sizes.panel - 380.0).max(self.state.sizes.sidebar + 16.0),
-            y: (h - self.state.sizes.player - 150.0).max(60.0),
+            y: (h - screen::player_cover(&self.state) - 150.0).max(60.0),
             initial: String::new(),
         });
     }
@@ -3027,7 +3070,7 @@ impl App {
             path_of(self, index).into_iter().collect()
         };
         if !paths.is_empty() {
-            self.row_drag = Some(RowDrag { paths, from: self.cursor, active: false });
+            self.row_drag = Some(RowDrag { paths, from: self.cursor, active: false, dest: None, other_row: None, other_pane: false });
         }
     }
 
@@ -3041,11 +3084,8 @@ impl App {
             }
             drag.active = true;
             self.pending_open = None;
-            self.cursor_icon = CursorIcon::Grabbing;
-            if let Some(window) = &self.window {
-                window.set_cursor(CursorIcon::Grabbing);
-            }
         }
+        self.drag_cursor();
         // Past the window's edge the drag becomes the system's, carrying the files themselves:
         // the only kind a DAW, a browser or Explorer can receive.
         let size = self.window.as_ref().map(|w| w.inner_size()).unwrap_or_default();
@@ -3060,51 +3100,156 @@ impl App {
             self.start_os_drag(paths);
             return;
         }
-        let target = self.drop_target_at();
-        if target != self.state.drop_over {
-            self.state.drop_over = target;
+        self.aim_drop();
+    }
+
+    /// Whether a drop now copies rather than moves: Ctrl held, as in Explorer (Option in Finder).
+    fn drop_copies(&self) -> bool {
+        if cfg!(target_os = "macos") { self.modifiers.alt_key() } else { self.modifiers.control_key() }
+    }
+
+    /// The hand while a row is dragged, with the plus on it while the drop would copy.
+    fn drag_cursor(&mut self) {
+        if !self.row_drag.as_ref().is_some_and(|d| d.active) {
+            return;
+        }
+        let icon = if self.drop_copies() { CursorIcon::Copy } else { CursorIcon::Grabbing };
+        if self.cursor_icon != icon {
+            self.cursor_icon = icon;
+            if let Some(window) = &self.window {
+                window.set_cursor(icon);
+            }
+        }
+    }
+
+    /// Works out where the dragged rows would land under the pointer, and lights it.
+    fn aim_drop(&mut self) {
+        let aim = self.drop_target_at();
+        let (dest, lit, other_row, other_pane) = match aim {
+            Some((dest, Lit::Here(action))) => (Some(dest), Some(action), None, false),
+            Some((dest, Lit::OtherRow(action))) => (Some(dest), None, Some(action), false),
+            Some((dest, Lit::OtherPane)) => (Some(dest), None, None, true),
+            None => (None, None, None, false),
+        };
+        let Some(drag) = self.row_drag.as_mut() else { return };
+        let changed = lit != self.state.drop_over || other_row != drag.other_row || other_pane != drag.other_pane;
+        drag.dest = dest;
+        drag.other_row = other_row;
+        drag.other_pane = other_pane;
+        if changed {
+            self.state.drop_over = lit;
             self.redraw();
         }
     }
 
-    /// The folder under the pointer that the dragged rows could be moved into.
-    fn drop_target_at(&self) -> Option<Action> {
+    /// The folder under the pointer that the dragged rows could be put in, and what lights up
+    /// to say so. A folder row or a tree row; a quick-access folder, inside the library or not;
+    /// Downloads; and with the explorer split, the other half - a folder row in it, or anywhere
+    /// else in it for the folder it shows. That last one is the drag people reach for first
+    /// with two folders side by side, and it used to do nothing: only folder rows took a drop,
+    /// and a row in the other half was even looked up among this half's folders.
+    fn drop_target_at(&mut self) -> Option<(PathBuf, Lit)> {
         let (x, y) = (self.cursor.x as f32, self.cursor.y as f32);
-        let dragged = self.row_drag.as_ref().map(|d| d.paths.clone()).unwrap_or_default();
-        let hit = self.hits.iter().rev().find(|h| matches!(h.action, Action::Row(_) | Action::TreeRow(_) | Action::Quick(_)) && x >= h.rect[0] && x < h.rect[2] && y >= h.rect[1] && y < h.rect[3])?;
-        let dir = self.drop_dir(&hit.action)?;
-        // Not into itself, nor into the folder a dragged folder is.
-        let abs = PathBuf::from(self.data.absolute(&dir)?);
-        if dragged.iter().any(|p| *p == abs) {
+        let hit = self
+            .hits
+            .iter()
+            .rev()
+            .find(|h| matches!(h.action, Action::Row(_) | Action::TreeRow(_) | Action::Quick(_) | Action::Nav("downloads")) && x >= h.rect[0] && x < h.rect[2] && y >= h.rect[1] && y < h.rect[3])
+            .map(|h| h.action.clone());
+        let other = self.over_inactive();
+        let (dir, lit) = match hit {
+            Some(Action::Row(i)) if other => {
+                // A folder row takes it into that folder; a file row, into the folder it is in.
+                let (row, pane) = self.in_other_pane(|app| (app.row_folder(i), app.destination()));
+                match row {
+                    Some(dir) => (dir, Lit::OtherRow(Action::Row(i))),
+                    None => (pane?, Lit::OtherPane),
+                }
+            }
+            None if other => (self.in_other_pane(|app| app.destination())?, Lit::OtherPane),
+            Some(Action::Row(i)) => (self.row_folder(i)?, Lit::Here(Action::Row(i))),
+            Some(Action::TreeRow(i)) => {
+                let rel = self.state.tree.get(i).and_then(|row| self.library.folder(row.id)).map(|f| f.path).filter(|p| !p.is_empty())?;
+                (PathBuf::from(self.data.absolute(&rel)?), Lit::Here(Action::TreeRow(i)))
+            }
+            Some(Action::Quick(i)) => (PathBuf::from(&self.state.quick.get(i)?.path), Lit::Here(Action::Quick(i))),
+            Some(Action::Nav("downloads")) => (crate::files::downloads_dir()?, Lit::Here(Action::Nav("downloads"))),
+            _ => return None,
+        };
+        let dragged = &self.row_drag.as_ref()?.paths;
+        // Another machine's library is read-only, either way round.
+        if crate::remote::is_remote(&dir.to_string_lossy()) || dragged.iter().any(|p| crate::remote::is_remote(&p.to_string_lossy())) {
             return None;
         }
-        Some(hit.action.clone())
-    }
-
-    /// A drop target's folder, relative to the library.
-    fn drop_dir(&self, target: &Action) -> Option<String> {
-        match target {
-            Action::Row(i) if *i < self.state.folders.len() => Some(self.state.folders[*i].path.clone()),
-            Action::TreeRow(i) => self.state.tree.get(*i).and_then(|row| self.library.folder(row.id)).map(|f| f.path).filter(|p| !p.is_empty()),
-            Action::Quick(i) => self.state.quick_dirs.get(*i).cloned().flatten(),
-            _ => None,
+        // Not into itself or anywhere under it; and a move to where everything already is would
+        // do nothing, so nothing is lit for it. A copy there is a duplicate, as in Explorer.
+        if dragged.iter().any(|p| dir.starts_with(p)) {
+            return None;
         }
+        if !self.drop_copies() && dragged.iter().all(|p| p.parent() == Some(dir.as_path())) {
+            return None;
+        }
+        Some((dir, lit))
     }
 
-    /// `moveIntoFolder`: the dragged files moved into the folder they were let go over,
-    /// leaving out what is already there.
-    fn drop_into(&mut self, target: &Action, paths: Vec<PathBuf>) {
-        let Some(dest) = self.drop_dir(target).and_then(|d| self.data.absolute(&d)).map(PathBuf::from) else { return };
-        let moving: Vec<PathBuf> = paths.into_iter().filter(|p| p.parent() != Some(dest.as_path()) && *p != dest).collect();
+    /// Row `i`'s folder on disk, if it is a folder row.
+    fn row_folder(&self, i: usize) -> Option<PathBuf> {
+        let folder = self.state.folders.get(i)?;
+        self.data.absolute(&folder.path).map(PathBuf::from)
+    }
+
+    /// Asks `f` about the split's other half, by trading it in for the moment it takes.
+    fn in_other_pane<R>(&mut self, f: impl FnOnce(&Self) -> R) -> R {
+        self.swap_panes();
+        let answer = f(self);
+        self.swap_panes();
+        answer
+    }
+
+    /// `moveIntoFolder`: the dragged rows put in the folder they were let go over - moved, or
+    /// copied with Ctrl held - leaving out what a move would not change.
+    fn drop_into(&mut self, dest: &std::path::Path, paths: Vec<PathBuf>, copy: bool) {
+        use crate::fsops::Mode;
+        let mode = if copy { Mode::Copy } else { Mode::Move };
+        let moving: Vec<PathBuf> = paths.into_iter().filter(|p| copy || (p.parent() != Some(dest) && *p != dest)).collect();
         if moving.is_empty() {
             return;
         }
-        let outcome = crate::fsops::transfer(&moving, &dest, crate::fsops::Mode::Move);
-        self.undo_history.remember(crate::undo::Kind::Move, &outcome.moves);
-        self.after(&outcome.moves, crate::fsops::Mode::Move);
+        let outcome = crate::fsops::transfer(&moving, dest, mode);
+        self.undo_history.remember(if copy { crate::undo::Kind::Copy } else { crate::undo::Kind::Move }, &outcome.moves);
+        self.after(&outcome.moves, mode);
         if let Some(error) = outcome.error {
             self.notify(error);
+        } else if !outcome.moves.is_empty() {
+            // Said, because the place it went may not be on screen: a quick-access folder,
+            // Downloads, a folder in the tree.
+            let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dest.to_string_lossy().into_owned());
+            let n = outcome.moves.len();
+            let what = if n == 1 { "1 item".to_string() } else { format!("{} items", crate::library::format_count(n as i64)) };
+            self.notify(format!("{} {what} to {name}.", if copy { "Copied" } else { "Moved" }));
         }
+    }
+
+    /// The other half of the split read again from the index or the disk, keeping where it was
+    /// scrolled and what was picked in it - after an operation that may have changed what it
+    /// shows. Not while a query is typed: the search box is shared, and its answer would come
+    /// back to the half being worked in.
+    fn refresh_parked(&mut self) {
+        if self.parked.is_none() || !self.state.search.value.trim().is_empty() || self.state.recursive {
+            return;
+        }
+        self.swap_panes();
+        let view = self.state.view;
+        if matches!(view, View::Folder | View::Downloads) && !crate::devices::is_device(self.state.folder.id) {
+            let (scroll, picked) = (self.state.scroll, self.picked());
+            // A saved view keeps its whole list App-wide; the half being worked in keeps its own.
+            let kept = std::mem::take(&mut self.view_files);
+            self.show_view(view);
+            self.view_files = kept;
+            self.state.scroll = scroll.min((table::row_count(&self.state) as f32 * table::ROW - table::ROW).max(0.0));
+            self.reselect(picked);
+        }
+        self.swap_panes();
     }
 
     /// The system drag, with the shell's own data object for the files - what Explorer itself
@@ -3777,12 +3922,13 @@ impl App {
     }
 
     /// One full frame into `frame`, at the given device size and scale.
-    pub fn draw(&mut self, width: u32, height: u32, scale: f32) -> &Pixmap {
+    pub fn draw(&mut self, width: u32, height: u32, scale: f32) {
         let started = Instant::now();
         self.refresh_clock();
+        self.slide_player();
         self.match_icon_scale(scale);
         let reuse = self.frame.as_ref().is_some_and(|f| f.width() == width && f.height() == height);
-        if !reuse {
+        if !reuse && self.gpu.is_none() {
             self.frame = Pixmap::new(width.max(1), height.max(1));
         }
         let viewport = (width as f32 / scale, height as f32 / scale);
@@ -3805,12 +3951,23 @@ impl App {
         }
         self.update_tour(viewport);
         let tree = self.build_tree(viewport);
-        let frame = self.frame.as_mut().expect("frame");
-        frame.fill(self.theme.background.skia());
         self.ui.spin = (self.started.elapsed().as_millis() % 1000) as f32 * 0.36;
-        self.hits = render(&mut self.ui, &tree, frame, scale, self.hovered.as_ref());
-        // A spinner on screen asks for its next frame; 30 a second is smooth for one icon.
-        self.spin_at = (self.ui.spinning || self.state.tour.is_some() || self.state.about.is_some_and(|at| at.elapsed() < crate::overlay::ABOUT_TYPED)).then(|| Instant::now() + Duration::from_millis(33));
+        if let Some(gpu) = self.gpu.as_mut() {
+            let scene = gpu.begin(width, height, self.theme.background);
+            self.hits = crate::ui::tree::render_scene(&mut self.ui, &tree, scene, scale, self.hovered.as_ref());
+            // The glyph atlas filled up and dropped something: it starts over next frame.
+            if gpu.finish() {
+                self.redraw();
+            }
+        } else {
+            let frame = self.frame.as_mut().expect("frame");
+            frame.fill(self.theme.background.skia());
+            self.hits = render(&mut self.ui, &tree, frame, scale, self.hovered.as_ref());
+        }
+        // A spinner on screen asks for its next frame; 30 a second is smooth for one icon. The
+        // player sliding is the whole panel moving, where 30 a second reads as a stutter.
+        let pace = if self.player_sliding() { 16 } else { 33 };
+        self.spin_at = (self.ui.spinning || self.player_sliding() || self.state.tour.is_some() || self.state.about.is_some_and(|at| at.elapsed() < crate::overlay::ABOUT_TYPED)).then(|| started + Duration::from_millis(pace));
         // The sidebar's gutters follow what this frame found overflowing; a change is one
         // more frame.
         let overflows = |key: &str| self.ui.extents.get(key).is_none_or(|(viewport, content)| *content > *viewport + 0.5);
@@ -3820,7 +3977,7 @@ impl App {
             self.state.tree_gutter = tree;
             self.redraw();
         }
-        self.request_analysis(table::body_height(viewport.1, self.state.sizes.player));
+        self.request_analysis(table::body_height(viewport.1, screen::player_cover(&self.state)));
         self.state.anchors = self
             .hits
             .iter()
@@ -3830,7 +3987,14 @@ impl App {
         if self.timing {
             eprintln!("frame {width}x{height} in {:.1}ms", started.elapsed().as_secs_f64() * 1000.0);
         }
-        self.frame.as_ref().expect("frame")
+    }
+
+    /// The last frame drawn, as pixels: the CPU's own, or read back from the card.
+    pub fn shot(&self) -> Option<Pixmap> {
+        match self.gpu.as_ref() {
+            Some(gpu) => gpu.read(),
+            None => self.frame.clone(),
+        }
     }
 
     /// An animation frame: only the live elements, over the last full frame. False when that
@@ -3953,7 +4117,7 @@ impl App {
             "table_x" => table::max_scroll_x(&self.state.columns, self.pane_width()),
             "table" => {
                 let height = self.logical_size().1;
-                (table::row_count(&self.state) as f32 * table::ROW - table::body_height(height, self.state.sizes.player)).max(0.0)
+                (table::row_count(&self.state) as f32 * table::ROW - table::body_height(height, screen::player_cover(&self.state))).max(0.0)
             }
             _ => self.ui.bars.iter().find(|b| b.key == key).map_or(0.0, |b| (b.content - b.viewport).max(0.0)),
         };
@@ -4011,6 +4175,7 @@ impl App {
                 }
             }
             Action::UpdateRestart => self.restart_to_update(event_loop),
+            Action::RestartApp => self.restart(event_loop),
             Action::Crumb(id) => self.open(id, true),
             Action::Up => self.up(),
             Action::TreeRow(index) => {
@@ -4066,9 +4231,10 @@ impl App {
                         self.rebuild_tree();
                     }
                 }
-                let (view, scroll) = (self.state.view, self.state.scroll);
+                let (view, scroll, picked) = (self.state.view, self.state.scroll, self.picked());
                 self.show_view(view);
                 self.state.scroll = scroll;
+                self.reselect(picked);
             }
             Action::Row(index) => self.press_row(index, double),
             Action::Dismiss => {
@@ -4553,6 +4719,23 @@ impl App {
                 }
             }
             Action::BrowseLibrary(peer_index, library_index) => self.browse_library(peer_index, library_index),
+            Action::ClosePlayer => {
+                // The sound stops now and the output goes with it (the next play opens it
+                // again); the track is let go once the panel has sunk out of view.
+                self.player = None;
+                self.prefetch = None;
+                self.state.region = None;
+                if let Some(now) = self.state.now.as_mut() {
+                    now.playing = false;
+                }
+                self.player_closing = true;
+                self.stopped();
+            }
+            Action::RemoteCacheClear => {
+                let freed = crate::remote_cache::clear();
+                self.notify(format!("Cleared {} of files played from other machines.", crate::settings_page::size_label(freed)));
+                self.refresh_settings_values();
+            }
             Action::BackupExport(pick) => self.export_bundle(pick),
             Action::BackupImport => self.import_backup(),
             Action::ImportCancel => self.state.importing = None,
@@ -4910,6 +5093,9 @@ impl App {
             return;
         }
         self.queue_index = at;
+        // The track after this one, if it is on another machine. Replaced on every start, which
+        // lets go of a download for a track that is no longer next.
+        self.prefetch = self.queue.get(at + 1).filter(|f| crate::remote::is_remote(&f.path)).and_then(|f| crate::remote_cache::prefetch(&f.path));
         // A tempo target means a different rate for each track; an interval, the same one.
         player.set_speed(rate_for(file.bpm, self.state.transport.varispeed) as f32);
         self.state.transport.queue = self.queue.iter().map(|f| f.name.clone()).collect();
@@ -4933,6 +5119,8 @@ impl App {
         let project = if file.ext == "flp" || !listed { None } else { self.library.project_for(&file.name, &file.dir) };
         // A loop belongs to the track it was drawn on.
         self.state.region = None;
+        // A track started while the last one was sinking away brings the player back up.
+        self.player_closing = false;
         self.state.now = Some(NowPlaying { file, details, time: 0.0, duration: 0.0, playing: true, wave, project });
         self.clear_at = None;
         self.next_tick = Instant::now();
@@ -5012,24 +5200,45 @@ impl App {
 
     /// Re-sorts in place, keeping the selection on the same rows.
     fn resort(&mut self) {
-        let ids = |s: &State| -> Vec<String> {
-            s.selection.iter().filter_map(|&i| match table::row_at(s, i) {
-                Some(table::RowRef::Folder(f)) => Some(format!("dir:{}", f.path)),
-                Some(table::RowRef::File(_, f)) => Some(f.path.clone()),
-                None => None,
-            }).collect()
-        };
-        let kept = ids(&self.state);
+        let kept = self.picked();
         self.sort_rows();
+        self.reselect(kept);
+    }
+
+    /// The selection and the focused row by what they are - a file's path, a folder's - rather
+    /// than where they sit, which a re-read or a re-sort changes.
+    fn picked(&self) -> (Vec<String>, Option<String>) {
         let s = &self.state;
-        let selection: BTreeSet<usize> = (0..table::row_count(s))
-            .filter(|&i| match table::row_at(s, i) {
-                Some(table::RowRef::Folder(f)) => kept.contains(&format!("dir:{}", f.path)),
-                Some(table::RowRef::File(_, f)) => kept.contains(&f.path),
-                None => false,
-            })
-            .collect();
-        self.state.focus = selection.iter().next().copied();
+        let id = |i: usize| match table::row_at(s, i) {
+            Some(table::RowRef::Folder(f)) => Some(format!("dir:{}", f.path)),
+            Some(table::RowRef::File(_, f)) => Some(f.path.clone()),
+            None => None,
+        };
+        (s.selection.iter().filter_map(|&i| id(i)).collect(), s.focus.and_then(id))
+    }
+
+    /// `picked` put back wherever those rows are now. What has left the folder drops out of the
+    /// selection, as it does in Explorer.
+    fn reselect(&mut self, (kept, focus): (Vec<String>, Option<String>)) {
+        let s = &self.state;
+        let id = |i: usize| match table::row_at(s, i) {
+            Some(table::RowRef::Folder(f)) => Some(format!("dir:{}", f.path)),
+            Some(table::RowRef::File(_, f)) => Some(f.path.clone()),
+            None => None,
+        };
+        let kept: HashSet<String> = kept.into_iter().collect();
+        let mut selection = BTreeSet::new();
+        let mut focused = None;
+        for i in 0..table::row_count(s) {
+            let Some(row) = id(i) else { continue };
+            if kept.contains(&row) {
+                selection.insert(i);
+            }
+            if focus.as_deref() == Some(row.as_str()) {
+                focused = Some(i);
+            }
+        }
+        self.state.focus = focused.or_else(|| selection.iter().next().copied());
         self.state.selection = selection;
     }
 
@@ -5067,12 +5276,6 @@ impl App {
     }
 
     fn open_row(&mut self, index: usize) {
-        if let Some(table::RowRef::File(_, file)) = table::row_at(&self.state, index) {
-            if self.state.gone.contains(&file.path) {
-                self.notify("That file isn't there any more.");
-                return;
-            }
-        }
         match table::row_at(&self.state, index) {
             Some(table::RowRef::Folder(folder)) => {
                 let id = folder.id;
@@ -5243,6 +5446,9 @@ impl App {
             random_skip_rated: s.random_skip_rated,
             random_favour_unrated: s.random_favour_unrated,
             always_on_top: s.always_on_top,
+            hardware_acceleration: s.hardware_acceleration.unwrap_or(false),
+            gpu_running: self.gpu.as_ref().map(|g| g.name.clone()),
+            gpu_failed: self.gpu_failed.clone(),
             show_stats: s.show_stats.unwrap_or(true),
             system_file_icons: s.system_file_icons.unwrap_or(true),
             undo_depth: s.undo_depth.unwrap_or(25).to_string(),
@@ -5265,6 +5471,7 @@ impl App {
             share_library: s.share_library.unwrap_or(true),
             run_in_background: s.run_in_background.unwrap_or(true),
             remote_download_dir: s.remote_download_dir.clone(),
+            remote_cache_bytes: crate::remote_cache::usage(),
             server: self.remote.as_ref().and_then(|r| r.state.lock().ok().map(|s| s.clone())),
             server_stats: self.remote.as_ref().and_then(|r| r.stats.lock().ok().map(|s| s.clone())),
             bundle_dir: s.bundle_export_dir.clone().filter(|d| !d.is_empty() && !crate::backup::in_app_bundle(std::path::Path::new(d))),
@@ -5429,6 +5636,12 @@ impl App {
                 s.system_file_icons = Some(on);
                 // Every type is looked up again the next time rows are resolved.
                 self.state.file_icons.clear();
+                on
+            }
+            "hardwareAcceleration" => {
+                // Read when the window is made: Settings offers the restart that applies it.
+                let on = !s.hardware_acceleration.unwrap_or(false);
+                s.hardware_acceleration = Some(on);
                 on
             }
             "alwaysOnTop" => {
@@ -5636,7 +5849,7 @@ impl App {
                 }
             }
         }
-        let body = table::body_height(self.logical_size().1, self.state.sizes.player);
+        let body = table::body_height(self.logical_size().1, screen::player_cover(&self.state));
         let top = index as f32 * table::ROW;
         if top < self.state.scroll {
             self.state.scroll = top;
@@ -5648,7 +5861,7 @@ impl App {
     /// The table's keys: arrows, Home/End, PageUp/PageDown, Enter, Backspace for up, 0-5 to
     /// rate, Ctrl+A, Escape. True when the key was the table's.
     fn table_key(&mut self, key: &Key) -> bool {
-        let body = table::body_height(self.logical_size().1, self.state.sizes.player);
+        let body = table::body_height(self.logical_size().1, screen::player_cover(&self.state));
         let page = ((body / table::ROW).floor() as usize).max(1);
         let total = table::row_count(&self.state);
         let focus = self.state.focus;
@@ -5743,10 +5956,15 @@ impl App {
     /// Waiting with nothing animating: until the next document write or the notice's end, or
     /// for input.
     fn idle_wait(&self) -> ControlFlow {
-        match self.doc.as_ref().and_then(DocStore::due).into_iter().chain(self.notice_until).chain(self.reread_at).chain(self.annotation_check_at).chain(self.volume_close_at).chain(self.probe_at).chain(self.spin_at).chain(self.preview_at).chain(self.peers_at).min() {
+        match self.idle_due() {
             Some(due) => ControlFlow::WaitUntil(due),
             None => ControlFlow::Wait,
         }
+    }
+
+    /// The soonest of the timers that run while nothing plays.
+    fn idle_due(&self) -> Option<Instant> {
+        self.doc.as_ref().and_then(DocStore::due).into_iter().chain(self.notice_until).chain(self.reread_at).chain(self.annotation_check_at).chain(self.volume_close_at).chain(self.probe_at).chain(self.spin_at).chain(self.preview_at).chain(self.peers_at).min()
     }
 
     pub fn flush_doc(&mut self) {
@@ -6002,7 +6220,8 @@ impl App {
             self.advance(phase);
         }
         let advanced = started.elapsed();
-        let live = !self.full && self.draw_live(w, h, scale);
+        // On the card every frame is drawn whole: it is cheaper than the bookkeeping.
+        let live = !self.full && self.gpu.is_none() && self.draw_live(w, h, scale);
         if !live {
             if self.timing {
                 match self.full_by.take() {
@@ -6014,11 +6233,60 @@ impl App {
             self.draw(w, h, scale);
         }
         self.full = false;
-        let (Some(screen), Some(frame)) = (self.screen.as_mut(), self.frame.as_ref()) else { return };
-        screen.present(frame, live.then_some(&self.ui.damage[..]));
+        if self.gpu.is_none() {
+            let (Some(screen), Some(frame)) = (self.screen.as_mut(), self.frame.as_ref()) else { return };
+            screen.present(frame, live.then_some(&self.ui.damage[..]));
+        }
         if self.timing {
             eprintln!("present: advance {:.2}ms, total {:.2}ms", advanced.as_secs_f64() * 1000.0, started.elapsed().as_secs_f64() * 1000.0);
         }
+    }
+}
+
+/// How long the player takes to rise into view or sink out of it.
+const PLAYER_SLIDE: f32 = 0.42;
+
+impl App {
+    /// The floating player rises while a track is loaded and sinks when none is: an ease out
+    /// that runs a little past where it stops and settles back, as a spring does, on the way up,
+    /// and a plain ease on the way down. A shot has no frames to animate over, so it is at rest.
+    fn slide_player(&mut self) {
+        let up = self.state.now.is_some() && !self.player_closing;
+        if up != self.player_up {
+            self.player_up = up;
+            self.player_from = self.state.player_shown;
+            self.player_since = Instant::now();
+        }
+        let to = if up { 1.0 } else { 0.0 };
+        if self.proxy.is_none() {
+            self.state.player_shown = to;
+            self.let_go_if_closed();
+            return;
+        }
+        let t = (self.player_since.elapsed().as_secs_f32() / PLAYER_SLIDE).min(1.0);
+        let eased = if up {
+            // `easeOutBack`, with a smaller overshoot than the usual 1.70158.
+            let (c1, c3) = (1.2f32, 2.2f32);
+            1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
+        } else {
+            t * t * (3.0 - 2.0 * t)
+        };
+        self.state.player_shown = self.player_from + (to - self.player_from) * eased;
+        if t >= 1.0 {
+            self.let_go_if_closed();
+        }
+    }
+
+    /// A closed player out of view: its track goes.
+    fn let_go_if_closed(&mut self) {
+        if self.player_closing && !self.player_up {
+            self.player_closing = false;
+            self.state.now = None;
+        }
+    }
+
+    fn player_sliding(&self) -> bool {
+        self.player_since.elapsed().as_secs_f32() < PLAYER_SLIDE
     }
 }
 
@@ -6106,7 +6374,30 @@ impl ApplicationHandler<Wake> for App {
         if self.data.settings.always_on_top {
             window.set_window_level(winit::window::WindowLevel::AlwaysOnTop);
         }
-        self.screen = Some(crate::present::Screen::new(window.clone()));
+        // The renderer is chosen once, here: a swap chain and a software surface do not take
+        // turns on one window. Without the card, or if it will not start, the CPU draws.
+        self.gpu = None;
+        if self.timing {
+            eprintln!("renderer: hardware acceleration {:?}, DirectWrite {}", self.data.settings.hardware_acceleration, self.ui.text.has_raster());
+        }
+        if cfg!(windows) && self.data.settings.hardware_acceleration == Some(true) {
+            let started = if self.ui.text.has_raster() {
+                crate::ui::gpu::Gpu::for_window(window.clone(), &self.ui.text.gamma_table())
+            } else {
+                Err("DirectWrite is not available".into())
+            };
+            match started {
+                Ok(gpu) => self.gpu = Some(gpu),
+                Err(why) => {
+                    eprintln!("hardware acceleration could not start: {why}");
+                    self.notify(format!("Hardware acceleration could not start ({why}). Drawing without it."));
+                    self.gpu_failed = Some(why);
+                }
+            }
+        }
+        if self.gpu.is_none() {
+            self.screen = Some(crate::present::Screen::new(window.clone()));
+        }
         self.window = Some(window);
         self.sync_background(false);
         #[cfg(target_os = "macos")]
@@ -6163,7 +6454,12 @@ impl ApplicationHandler<Wake> for App {
                 }
             }
             Wake::FolderChanged => {
-                self.reread_at = Some(Instant::now() + Duration::from_millis(600));
+                // A quarter of a second after the first change, and again a quarter after that
+                // while they keep coming. Pushed back on every change, as it was, a folder being
+                // written to for the length of an export showed nothing until the export ended.
+                if self.reread_at.is_none() {
+                    self.reread_at = Some(Instant::now() + Duration::from_millis(250));
+                }
             }
             Wake::Scan(event) => {
                 match event {
@@ -6257,11 +6553,10 @@ impl ApplicationHandler<Wake> for App {
                 self.devices.fill(id, outcome);
                 self.rebuild_tree();
                 if self.state.view == View::Folder && self.state.folder.id == id && !self.state.searching {
-                    let (scroll, selection, focus) = (self.state.scroll, self.state.selection.clone(), self.state.focus);
+                    let (scroll, picked) = (self.state.scroll, self.picked());
                     self.open(id, false);
                     self.state.scroll = scroll;
-                    self.state.selection = selection;
-                    self.state.focus = focus;
+                    self.reselect(picked);
                 }
                 self.redraw();
             }
@@ -6414,13 +6709,12 @@ impl ApplicationHandler<Wake> for App {
                     self.schedule_annotation_check();
                     self.state.total_files = self.library.total_files();
                     self.rebuild_tree();
-                    let (scroll, selection, focus) = (self.state.scroll, self.state.selection.clone(), self.state.focus);
+                    let (scroll, picked) = (self.state.scroll, self.picked());
                     if !self.state.searching {
                         let view = self.state.view;
                         self.show_view(view);
                         self.state.scroll = scroll;
-                        self.state.selection = selection;
-                        self.state.focus = focus;
+                        self.reselect(picked);
                     }
                     self.redraw();
                 }
@@ -6482,7 +6776,9 @@ impl ApplicationHandler<Wake> for App {
                 }
                 event_loop.set_control_flow(self.idle_wait());
             } else {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(at));
+                // The wipe, or anything due sooner: waiting only for the wipe held every other
+                // timer back until it - the player's slide out of view stopped a step in.
+                event_loop.set_control_flow(ControlFlow::WaitUntil(self.idle_due().map_or(at, |due| due.min(at))));
             }
         } else {
             event_loop.set_control_flow(self.idle_wait());
@@ -6681,7 +6977,7 @@ impl ApplicationHandler<Wake> for App {
                 let scale = self.scale() as f32;
                 let (w, h) = self.logical_size();
                 let (lx, ly) = (x / scale, y / scale);
-                let in_table = lx >= self.state.sizes.sidebar && lx < w - self.state.sizes.panel && ly >= 38.0 + 30.0 && ly < h - self.state.sizes.player;
+                let in_table = lx >= self.state.sizes.sidebar && lx < w - self.state.sizes.panel && ly >= 38.0 + 30.0 && ly < h - screen::player_cover(&self.state);
                 if row.is_some() || in_table {
                     self.open_menu(row);
                 }
@@ -6700,8 +6996,10 @@ impl ApplicationHandler<Wake> for App {
                 if let Some(drag) = self.row_drag.take() {
                     if drag.active {
                         self.pending_open = None;
-                        if let Some(target) = self.state.drop_over.take() {
-                            self.drop_into(&target, drag.paths);
+                        self.state.drop_over = None;
+                        if let Some(dest) = drag.dest {
+                            let copy = self.drop_copies();
+                            self.drop_into(&dest, drag.paths, copy);
                         }
                         self.cursor_icon = CursorIcon::Default;
                         if let Some(window) = &self.window {
@@ -6809,7 +7107,15 @@ impl ApplicationHandler<Wake> for App {
                     }
                 }
             }
-            WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+                // Ctrl pressed or let go mid-drag turns a move into a copy or back: the cursor
+                // says which, and a move onto where the rows already are stops being a target.
+                if self.row_drag.as_ref().is_some_and(|d| d.active) {
+                    self.drag_cursor();
+                    self.aim_drop();
+                }
+            }
             WindowEvent::MouseWheel { delta, .. } => {
                 // Over the half not being worked in, that half scrolls - without being brought
                 // forward, as a wheel does not change which pane you are in.

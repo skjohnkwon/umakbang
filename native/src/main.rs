@@ -55,6 +55,7 @@ mod tailscale;
 mod tray;
 mod fl_plugins;
 mod remote;
+mod remote_cache;
 mod devices;
 mod backup;
 mod import_wizard;
@@ -80,6 +81,15 @@ use winit::event_loop::{ControlFlow, EventLoop};
 
 fn main() {
     let mut args: Vec<String> = std::env::args().collect();
+    // Settings' "Restart now": the copy started to replace this one waits for it to go, or the
+    // single-instance check would hand it straight back to the copy that is quitting.
+    if let Some(at) = args.iter().position(|a| a == "--after") {
+        if let Some(pid) = args.get(at + 1).and_then(|p| p.parse().ok()) {
+            updater::wait_for_exit(pid);
+        }
+        let end = (at + 2).min(args.len());
+        args.drain(at..end);
+    }
     // The update hand-over, the uninstaller and setup: none of them is the app.
     if args.len() >= 4 && args[1] == "--apply-update" {
         updater::apply(&PathBuf::from(&args[2]), args[3].parse().unwrap_or(0), &args[4..]);
@@ -271,6 +281,60 @@ fn main() {
         }
         return;
     }
+    // `cachecheck <host:port> <library id> <library path> <within> <original> <cache dir> [seek]`:
+    // a file from another machine read through the download cache as the player reads it, timed,
+    // compared byte for byte with `original`, then opened again (which must come from the cache).
+    // `seek` reads near the end first, as a jump ahead does.
+    if args.get(1).map(String::as_str) == Some("cachecheck") && args.len() >= 8 {
+        use std::io::{Read, Seek, SeekFrom};
+        let root = remote::RemoteRoot { label: "test".into(), path: args[4].clone(), host: args[2].clone(), library_id: args[3].clone(), device_id: "test".into(), device_name: "test".into() };
+        remote::register(root.clone());
+        remote_cache::set_dir(PathBuf::from(&args[7]));
+        let original = std::fs::read(&args[6]).expect("original");
+        let path = root.path_of(&args[5]);
+        remote_cache::note(&path, original.len() as i64, 1.0);
+        for pass in ["first", "again"] {
+            let started = std::time::Instant::now();
+            let (mut reader, len) = match remote::open(&path) {
+                Ok(opened) => opened,
+                Err(e) => {
+                    println!("{pass}: open failed: {e}");
+                    return;
+                }
+            };
+            println!("{pass}: opened in {:.0}ms, {len} bytes", started.elapsed().as_secs_f64() * 1000.0);
+            let mut got = vec![0u8; len as usize];
+            if pass == "first" && args.get(8).map(String::as_str) == Some("seek") {
+                let at = len * 9 / 10;
+                let jumped = std::time::Instant::now();
+                reader.seek(SeekFrom::Start(at)).unwrap();
+                let mut tail = vec![0u8; 1024 * 1024];
+                let n = reader.read(&mut tail).unwrap();
+                println!("  jumped to 90%: {n} bytes in {:.0}ms, matches: {}", jumped.elapsed().as_secs_f64() * 1000.0, tail[..n] == original[at as usize..at as usize + n]);
+                reader.seek(SeekFrom::Start(0)).unwrap();
+            }
+            let mut at = 0usize;
+            let mut marks = Vec::new();
+            while at < got.len() {
+                match reader.read(&mut got[at..]) {
+                    Ok(0) => break,
+                    Ok(n) => at += n,
+                    Err(e) => {
+                        println!("  read failed at {at}: {e}");
+                        break;
+                    }
+                }
+                if marks.len() < 10 && at * 10 >= got.len() * (marks.len() + 1) {
+                    marks.push(format!("{:.1}s", started.elapsed().as_secs_f64()));
+                }
+            }
+            println!("  read {at} bytes in {:.2}s (each tenth by {}), matches the original: {}", started.elapsed().as_secs_f64(), marks.join(" "), got[..at] == original[..] && at == original.len());
+            drop(reader);
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            println!("  cached: {}", remote_cache::cached(&path).is_some());
+        }
+        return;
+    }
     if args.get(1).map(String::as_str) == Some("remotecheck") && args.len() >= 6 {
         let root = remote::RemoteRoot { label: "test".into(), path: "/".into(), host: args[2].clone(), library_id: args[3].clone(), device_id: "test".into(), device_name: "test".into() };
         let out = PathBuf::from(&args[5]);
@@ -319,6 +383,9 @@ fn main() {
     // First, so that opening the library can already fail somewhere visible.
     let crash_dir = PathBuf::from(&args[1]).parent().map(PathBuf::from).unwrap_or_default();
     crash::install(&crash_dir);
+    // Files played from other machines, beside the library database: this machine's, never in
+    // the profile that travels.
+    remote_cache::set_dir(crash_dir.join("remote-cache"));
     let library = library::Library::open(&PathBuf::from(&args[1])).expect("open library");
     userdata::UserData::prepare(&PathBuf::from(&args[2]));
     let data = userdata::UserData::load(&PathBuf::from(&args[2]));
@@ -423,18 +490,40 @@ fn main() {
         app.state.about = Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
     }
     let play: Option<usize> = std::env::var("UMAKBANG_PLAY").ok().and_then(|v| v.parse().ok());
+    // `UMAKBANG_GPU=1`: a shot or the bench drawn by the graphics card, offscreen, the frame
+    // read back - what the GPU renderer is compared against the CPU one with.
+    if std::env::var("UMAKBANG_GPU").is_ok() && (args.iter().any(|a| a == "--shot" || a == "--bench")) {
+        match ui::gpu::Gpu::offscreen(&app.ui.text.gamma_table()) {
+            Ok(gpu) => {
+                eprintln!("drawing on {}", gpu.name);
+                app.gpu = Some(gpu);
+            }
+            Err(why) => eprintln!("no GPU: {why}"),
+        }
+    }
 
     // `--bench <frames>`: scrolls the open folder a few rows per frame and times each full
     // redraw, which is the work a wheel turn costs.
     if let Some(at) = args.iter().position(|a| a == "--bench") {
         let frames: usize = args.get(at + 1).and_then(|v| v.parse().ok()).unwrap_or(300);
+        // With `UMAKBANG_PLAY`, a track loaded, so the floating player is up over the rows.
+        if let Some(index) = play {
+            app.play(index);
+        }
+        let scale: f32 = std::env::var("UMAKBANG_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+        let (w, h) = ((1360.0 * scale) as u32, (860.0 * scale) as u32);
+        app.draw(w, h, scale);
         let rows = table::row_count(&app.state) as f32;
-        let max = (rows * table::ROW - table::body_height(860.0, app.state.sizes.player)).max(0.0);
+        let max = (rows * table::ROW - table::body_height(860.0, screen::player_cover(&app.state))).max(0.0);
         let mut times = Vec::with_capacity(frames);
         for i in 0..frames {
             app.state.scroll = (i as f32 * 3.0 * table::ROW) % (max + 1.0);
             let started = std::time::Instant::now();
-            app.draw(1360, 860, 1.0);
+            app.draw(w, h, scale);
+            // On the card the frame is only done when the card says so.
+            if let Some(gpu) = app.gpu.as_ref() {
+                gpu.wait();
+            }
             times.push(started.elapsed().as_secs_f64() * 1000.0);
         }
         times.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -463,7 +552,10 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_millis(16));
                 app.advance(visualizers::Phase::Live);
                 let started = std::time::Instant::now();
-                if !app.draw_live((1360.0 * scale) as u32, (860.0 * scale) as u32, scale) {
+                if app.gpu.is_some() {
+                    app.draw((1360.0 * scale) as u32, (860.0 * scale) as u32, scale);
+                    app.gpu.as_ref().expect("checked").wait();
+                } else if !app.draw_live((1360.0 * scale) as u32, (860.0 * scale) as u32, scale) {
                     eprintln!("live frame fell back to a full one");
                     app.draw((1360.0 * scale) as u32, (860.0 * scale) as u32, scale);
                 }
@@ -504,7 +596,8 @@ fn main() {
             }
         }
         let started = std::time::Instant::now();
-        let frame = app.draw(w, h, scale);
+        app.draw(w, h, scale);
+        let frame = app.shot().expect("frame");
         if std::env::var("UMAKBANG_TIMING").is_ok() {
             eprintln!("frame drawn in {:.1}ms", started.elapsed().as_secs_f64() * 1000.0);
         }

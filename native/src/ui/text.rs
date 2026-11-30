@@ -274,6 +274,52 @@ impl Text {
         }
     }
 
+    /// Whether glyphs come from DirectWrite, which is what `glyphs` hands out.
+    pub fn has_raster(&self) -> bool {
+        self.raster.is_some()
+    }
+
+    /// The coverage corrections `draw` blends with, one row of 256 per text-channel value:
+    /// what the GPU renderer looks them up in.
+    pub fn gamma_table(&self) -> Vec<u8> {
+        self.blend.tables.iter().flat_map(|row| row.iter().copied()).collect()
+    }
+
+    /// What `draw` would blend, handed out instead: each glyph's coverage (three bytes a pixel),
+    /// where its top-left lands in device pixels, and a key naming that bitmap - for the GPU
+    /// renderer, which blends on its own. Placed exactly as `draw` places them.
+    pub fn glyphs(&mut self, text: &str, style: &TextStyle, x: f32, y: f32, mut out: impl FnMut(u64, &super::dwrite::Glyph, i32, i32)) {
+        use std::hash::{Hash, Hasher};
+        let key = Text::key(text, style);
+        if !self.shaped.contains_key(&key) {
+            self.shape(text, style);
+        }
+        let Text { fonts, shaped, raster, .. } = self;
+        let Some(raster) = raster.as_mut() else { return };
+        let shaped = shaped.get(&key).expect("shaped above");
+        for run in shaped.buffer.layout_runs() {
+            let size = style.size;
+            let (ascent, descent) = ((size * SEGOE_ASCENT).round(), (size * SEGOE_DESCENT).round());
+            let baseline = (y + ((style.line_height - ascent - descent) / 2.0).floor() + ascent).round() as i32;
+            for g in run.glyphs {
+                let Some(face) = fonts.db().face(g.font_id) else { continue };
+                let path = match &face.source {
+                    fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => path.clone(),
+                    _ => continue,
+                };
+                let index = face.index;
+                let pen = x + g.x + g.font_size * g.x_offset;
+                let quarters = (pen * PHASES).round() as i32;
+                let whole = quarters.div_euclid(PHASES as i32);
+                let phase = quarters.rem_euclid(PHASES as i32) as u8;
+                let Some(glyph) = raster.glyph(&path, index, g.glyph_id, g.font_size, phase, style.grayscale) else { continue };
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                (&path, index, g.glyph_id, g.font_size.to_bits(), phase, style.grayscale).hash(&mut hasher);
+                out(hasher.finish(), glyph, whole + glyph.left, baseline + glyph.top);
+            }
+        }
+    }
+
     /// The fallback where DirectWrite is not there: swash's grayscale coverage.
     fn draw_swash(&mut self, target: &mut PixmapMut, key: &Key, style: &TextStyle, x: f32, y: f32, clip: [f32; 4]) {
         let [cr, cg, cb, ca] = style.color.to_u8();

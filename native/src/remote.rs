@@ -43,7 +43,7 @@ impl RemoteRoot {
         if self.host.contains(':') { format!("http://{}", self.host) } else { format!("http://{}:{PORT}", self.host) }
     }
 
-    fn url(&self, route: &str, rel: &str, scope: Option<&str>) -> String {
+    pub(crate) fn url(&self, route: &str, rel: &str, scope: Option<&str>) -> String {
         let mut url = format!("{}{route}?library={}&rel={}", self.base(), encode(&self.library_id), encode(rel));
         if let Some(scope) = scope {
             url.push_str(&format!("&scope={scope}"));
@@ -188,6 +188,11 @@ impl Seek for RemoteReader {
 /// A file to decode, wherever it is, and how long it is.
 pub fn open(path: &str) -> std::io::Result<(Box<dyn ReadSeek>, u64)> {
     if let Some((root, within)) = root_of(path) {
+        // Downloaded whole as it plays and kept (`remote_cache`); read piece by piece only where
+        // there is no cache folder, as in the test hooks.
+        if let Ok((reader, len)) = crate::remote_cache::open(&root, &within, path) {
+            return Ok((Box::new(std::io::BufReader::with_capacity(64 * 1024, reader)), len));
+        }
         let reader = RemoteReader::open(&root, &within, None)?;
         let len = reader.len();
         // Buffered on top, so the decoder's small reads come out of memory.
@@ -310,6 +315,7 @@ impl Listing {
                     file.musical_key = entry.get("detectedKey").and_then(Value::as_str).map(str::to_string);
                 }
             }
+            crate::remote_cache::note(&file.path, file.size, file.mtime);
             self.files.push(file);
         }
     }
@@ -464,59 +470,71 @@ fn sha256_of(path: &Path) -> std::io::Result<String> {
 pub fn copy_one(root: &RemoteRoot, within: &str, scope: Option<&str>, target: &Path, report: &(dyn Fn(Progress) + Sync)) -> Result<(), String> {
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let part = PathBuf::from(format!("{}.part", target.display()));
+    // A file already played here is in the cache: copied from there, then checked against the
+    // other machine's hash like any copy.
+    let cached = if scope.is_none() { crate::remote_cache::cached(&root.path_of(within)) } else { None };
     let result = (|| -> Result<(), String> {
-        let total = size_of(root, within, scope)?;
-        let file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
-        file.set_len(total).map_err(|e| e.to_string())?;
-        drop(file);
-        let received = std::sync::atomic::AtomicU64::new(0);
-        let next = std::sync::atomic::AtomicU64::new(0);
-        let failure: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-        let ranges = total.div_ceil(CHUNK);
-        std::thread::scope(|scope_| {
-            for _ in 0..PARALLEL.min(ranges.max(1) as usize) {
-                scope_.spawn(|| {
-                    let agent = agent(Duration::from_secs(120));
-                    let Ok(mut out) = std::fs::OpenOptions::new().write(true).open(&part) else { return };
-                    loop {
-                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if index >= ranges || failure.lock().map(|f| f.is_some()).unwrap_or(true) {
-                            return;
-                        }
-                        let start = index * CHUNK;
-                        let end = (start + CHUNK).min(total) - 1;
-                        let outcome = (|| -> Result<(), String> {
-                            let response = agent.get(root.url("/file", within, scope)).header("Range", &format!("bytes={start}-{end}")).call().map_err(|e| e.to_string())?;
-                            let status = response.status().as_u16();
-                            if status != 206 && !(status == 200 && start == 0) {
-                                return Err(format!("{} answered {status}", root.device_name));
-                            }
-                            out.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
-                            let mut body = response.into_body().into_reader();
-                            let mut buf = vec![0u8; 256 * 1024];
-                            loop {
-                                let n = body.read(&mut buf).map_err(|e| e.to_string())?;
-                                if n == 0 {
-                                    break;
-                                }
-                                out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-                                let got = received.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed) + n as u64;
-                                report(Progress { name: name.clone(), received: got, total, verifying: false });
-                            }
-                            Ok(())
-                        })();
-                        if let Err(e) = outcome {
-                            if let Ok(mut f) = failure.lock() {
-                                f.get_or_insert(e);
-                            }
-                            return;
-                        }
-                    }
-                });
+        let total = match &cached {
+            Some(from) => {
+                let total = std::fs::copy(from, &part).map_err(|e| e.to_string())?;
+                report(Progress { name: name.clone(), received: total, total, verifying: false });
+                total
             }
-        });
-        if let Some(e) = failure.into_inner().ok().flatten() {
-            return Err(e);
+            None => size_of(root, within, scope)?,
+        };
+        if cached.is_none() {
+            let file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+            file.set_len(total).map_err(|e| e.to_string())?;
+            drop(file);
+            let received = std::sync::atomic::AtomicU64::new(0);
+            let next = std::sync::atomic::AtomicU64::new(0);
+            let failure: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+            let ranges = total.div_ceil(CHUNK);
+            std::thread::scope(|scope_| {
+                for _ in 0..PARALLEL.min(ranges.max(1) as usize) {
+                    scope_.spawn(|| {
+                        let agent = agent(Duration::from_secs(120));
+                        let Ok(mut out) = std::fs::OpenOptions::new().write(true).open(&part) else { return };
+                        loop {
+                            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if index >= ranges || failure.lock().map(|f| f.is_some()).unwrap_or(true) {
+                                return;
+                            }
+                            let start = index * CHUNK;
+                            let end = (start + CHUNK).min(total) - 1;
+                            let outcome = (|| -> Result<(), String> {
+                                let response = agent.get(root.url("/file", within, scope)).header("Range", &format!("bytes={start}-{end}")).call().map_err(|e| e.to_string())?;
+                                let status = response.status().as_u16();
+                                if status != 206 && !(status == 200 && start == 0) {
+                                    return Err(format!("{} answered {status}", root.device_name));
+                                }
+                                out.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+                                let mut body = response.into_body().into_reader();
+                                let mut buf = vec![0u8; 256 * 1024];
+                                loop {
+                                    let n = body.read(&mut buf).map_err(|e| e.to_string())?;
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                                    let got = received.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed) + n as u64;
+                                    report(Progress { name: name.clone(), received: got, total, verifying: false });
+                                }
+                                Ok(())
+                            })();
+                            if let Err(e) = outcome {
+                                if let Ok(mut f) = failure.lock() {
+                                    f.get_or_insert(e);
+                                }
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(e) = failure.into_inner().ok().flatten() {
+                return Err(e);
+            }
         }
         report(Progress { name: name.clone(), received: total, total, verifying: true });
         let mut hash_url = root.url("/hash", within, scope);

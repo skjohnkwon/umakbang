@@ -345,6 +345,30 @@ mod mac {
     }
 }
 
+/// Waits, up to 30 seconds, for process `pid` to have gone.
+#[cfg(windows)]
+pub fn wait_for_exit(pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if !handle.is_null() {
+            WaitForSingleObject(handle, 30_000);
+            CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn wait_for_exit(pid: u32) {
+    for _ in 0..120 {
+        if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
 /// The staged copy's half: waits for the old process to go, puts itself where it was, and
 /// starts it. Retried, because Windows can hold an exe open a moment after its process exits.
 #[cfg(windows)]

@@ -81,6 +81,33 @@ not the way the plan above it assumed.
   ~100MB before a single widget. Drawing the interface on the CPU into a shared buffer costs
   11MB. A 1360x860 window is a 4.6MB pixel buffer; redrawing only what changed keeps it cheap.
 
+## Hardware acceleration (optional, Windows)
+
+Settings -> Window -> Hardware acceleration (`hardwareAcceleration`, `LOCAL_ONLY`, off by
+default) draws the window with wgpu on DX12 instead (`ui/gpu.rs`). Both renderers draw from one
+walk of the element tree (`tree::paint_one` writes to `Out::Cpu` or `Out::Gpu`), so layout, hit
+targets and scrollbars cannot drift apart; only the pixels differ in who makes them.
+
+- **What the card draws:** boxes, borders and shadows as signed-distance quads, glyphs and icons
+  out of one atlas, images as kept textures, faded boxes as layers, the glass as a downsample
+  and two blur passes. Painters (visualizers, charts, a scrollbar's arrows) still rasterise on
+  the CPU, into textures of their own.
+- **Text is DirectWrite's ClearType coverage blended per channel through `text::Blend`'s
+  tables**, which takes dual-source blending. Measured against the CPU renderer on the same
+  frame, text, icons and borders differ by at most a few levels in a channel.
+- **Measured, a scroll frame with the player up**: 11.3 -> 5.6ms at 100%, 20.7 -> 7.6ms at 150%,
+  32.4 -> 9.9ms at 200% (RTX 5070, waiting for the card each frame). What is left is the tree,
+  layout and the painters, about 3ms of it scale-independent.
+- **The cost**, on the same machine and profile: working set 61 -> 135MB, committed memory 41 ->
+  251MB. That is the driver, and why the CPU renderer stays the default.
+- **Chosen once, when the window is made.** A swap chain and a softbuffer surface do not take
+  turns on one HWND, so changing it offers Restart now, which starts a copy with `--after <pid>`
+  that waits for this one to go (the single-instance lock would hand it straight back otherwise).
+  If the card will not start, the CPU draws and Settings says why.
+- **Not on a Mac yet:** text there is swash's grayscale, which `Text::glyphs` does not hand out.
+- `UMAKBANG_GPU=1` with `--shot` or `--bench` renders offscreen and reads the frame back, which is
+  how the two renderers are compared pixel for pixel.
+
 ## The interface: our own, drawn on the CPU, built to look 1:1
 
 It has to look like the current app, as close to identical as possible. egui cannot - it has
@@ -210,6 +237,40 @@ fixed before the next starts.
    wizard, Velopack installer and updates, settings page, first-run tour.
 6. ~~**Videos.**~~ Dropped: not part of umakbang.
 
+## The player floats
+
+The transport is a pane of frosted glass that rises from the bottom once a track is loaded
+(`screen.rs` `transport`, placed over the middle column) and sinks when its close button lets
+the track go, keeping the track on it until it is out of view. It is not a strip that takes
+rows from the table: the rows run under it, blurred through it, and the table's scroll range and
+scrollbars stop where it starts (`player_cover`, `El::bars_short`). Pages stop above it.
+
+- **The glass is drawn by this renderer** (`El::glass`, `frost` in `ui/tree.rs`): what is already
+  painted under the box, averaged down to a quarter of the resolution each way, three box blurs,
+  scaled back up smoothly through the rounded shape, then the card colour over it and a light
+  rim. rust-glass (the look asked for) is a GPU framework of its own and would replace every
+  screen. Quarter resolution because a blur keeps nothing a quarter-size copy has lost; the blur
+  is ~5ms of a Retina frame. Only full frames pay: animation frames repaint the waveform and
+  clock over the backdrop recorded after the glass.
+- **Its shadow is the cheap kind** (`soft_shadow`): the eight stacked rings every other shadow is
+  were 25ms of a Retina frame at this size, and the panel is redrawn whenever the list scrolls.
+- **The slide** is an ease-out with a small overshoot going up and a plain ease going down,
+  0.42s, driven by `spin_at` full frames (`slide_player`). After playback stops, the event loop
+  used to wait for the visualizers' wipe and nothing else, which stalled the slide partway down:
+  that wait now takes whichever timer is due first (`idle_due`).
+
+## The explorer is the disk, as Explorer shows it
+
+A file that leaves the folder on screen leaves the table: no faded row standing in for it, and
+no "isn't there any more" for clicking one. The Electron app kept vanished rows, dimmed, because
+the selection was held by row number and a row moving under the pointer sent the next click to
+a different file. The selection is now held by path (`picked` / `reselect` in `app.rs`) across
+every re-read, re-sort and refresh, so it stays on the same files however the rows move, and a
+file that went drops out of it. The folder watch re-reads 250ms after the first change and every
+250ms while changes keep coming; it used to wait for 600ms of quiet, so a folder written to for
+the length of an export showed nothing until the export ended. A folder that cannot be read (an
+unplugged drive) is left as the index has it rather than emptied (`Library::sync_folder`).
+
 ## Other machines are devices, not roots
 
 The sidebar's Folders section is **Devices** (`native/src/devices.rs`): this machine's library
@@ -234,6 +295,17 @@ says Browse instead of Add as root.
 - **That machine's stars, tags and detected tempo and key** come with each listing and search
   and are shown under whatever this machine has put on the same file. Its files are never
   analysed here: that would download the whole file to guess at something its owner already knows.
+- **Playing a peer's file downloads it whole and keeps it** (`remote_cache.rs`), as Spotify
+  does: a thread fetches 4MB segments back to back (HLS/DASH style; the HTTP client has no idle
+  timeout, so one endless request could hang on a dead connection) into `remote-cache` beside the
+  database, and the player reads only what has arrived. A drop is retried from the last byte that
+  arrived for 30s without progress; a read past what has arrived moves the download there. The
+  next track in the queue downloads while this one plays. A finished file is kept under a key of
+  device, library, path, size and modified time, capped at 2GB, least recently played out first;
+  Copy here copies from it. Measured through a 4MB/s proxy: a 60MB WAV whole in 15s, a jump to
+  90% answered in 75ms, an 8s outage mid-download resumed with every byte intact, a 45s outage
+  given up on cleanly. It replaced fetching 512KB at the moment the decoder reached it, where a
+  failed request ended the track. Test hook: `cachecheck`.
 - The tailnet is asked every 60s and on the Devices refresh button. A machine that stops
   answering keeps its row, faded, and is listed again when it comes back.
 - Test hooks: `devicecheck <host:port> <library id> <library path> [dir] [query]`, and

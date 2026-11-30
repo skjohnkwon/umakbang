@@ -5,6 +5,7 @@
 pub mod color;
 #[cfg_attr(target_os = "macos", path = "../mac/dwrite.rs")]
 pub mod dwrite;
+pub mod gpu;
 pub mod icons;
 pub mod text;
 pub mod tree;
@@ -29,10 +30,12 @@ pub struct Ui {
     pub spinning: bool,
     /// Painting inside a live element, whose own pieces don't cover it.
     pub in_live: bool,
+    /// The glass panel's shadow, kept while its size holds.
+    pub shadow: Option<tree::ShadowMask>,
 }
 
 impl Ui {
     pub fn new() -> Ui {
-        Ui { text: text::Text::new(), icons: icons::Icons::default(), backdrops: Vec::new(), damage: Vec::new(), extents: std::collections::HashMap::new(), scroll_rects: std::collections::HashMap::new(), bars: Vec::new(), spin: 0.0, spinning: false, in_live: false }
+        Ui { text: text::Text::new(), icons: icons::Icons::default(), backdrops: Vec::new(), damage: Vec::new(), extents: std::collections::HashMap::new(), scroll_rects: std::collections::HashMap::new(), bars: Vec::new(), spin: 0.0, spinning: false, in_live: false, shadow: None }
     }
 }

@@ -77,6 +77,8 @@ pub enum Action {
     /// Settings → Updates: ask GitHub now; restart into the staged version.
     UpdateCheck,
     UpdateRestart,
+    /// Settings: quit and start again, so a setting read at launch takes effect.
+    RestartApp,
     /// Remote: ask the tailnet again.
     PeersRefresh,
     /// Plugins: open the favourites manager, close it; pick a row (side, index); pick a side;
@@ -93,6 +95,10 @@ pub enum Action {
     PluginsCompare(usize),
     /// Remote: open a peer's library in the explorer (the serving peer, then the library).
     BrowseLibrary(usize, usize),
+    /// Remote: the files kept from playing other machines' libraries, cleared.
+    RemoteCacheClear,
+    /// The floating player's close button: playback stops and the track is let go.
+    ClosePlayer,
     /// Backup: write a bundle (true asks where), import a bundle or settings file. The import
     /// wizard: locate a folder, skip it, find them all in one folder, import, cancel. A peer's
     /// tags and ratings into the wizard; another machine's newer settings.
@@ -306,6 +312,9 @@ pub fn pane_widths(middle: f32, ratio: f32) -> (f32, f32) {
 
 pub struct State {
     pub folder: FolderRow,
+    /// How far the player has risen into view: 0 hidden below the window, 1 at rest, a little
+    /// past 1 on the way up, as it overshoots and settles.
+    pub player_shown: f32,
     /// Said in place of an empty table: a folder on another machine still being listed, or why
     /// it could not be.
     pub folder_status: Option<String>,
@@ -338,10 +347,6 @@ pub struct State {
     pub view: View,
     /// Files whose tempo and key are being worked out right now: their cells turn.
     pub analysing: std::collections::HashSet<String>,
-    /// Files that left the folder on screen while it was open (`unreachable`): kept where they
-    /// were and drawn faded, because a row vanishing under the pointer means the next click
-    /// lands on a different file. Gone once the folder is left.
-    pub gone: std::collections::HashSet<String>,
     pub settings_section: usize,
     pub stats: crate::stats_page::StatsState,
     /// The Stats row in the sidebar (`showStats`).
@@ -365,6 +370,9 @@ pub struct State {
     /// The folder a dragged row would land in if let go now: a folder row, a tree row or a
     /// quick-access row, lit as `.drop-over` lights it.
     pub drop_over: Option<Action>,
+    /// The explorer half being drawn would take a drag as a whole, into the folder it shows:
+    /// only ever set while the split's other half is built.
+    pub drop_pane: bool,
     /// The window's modes: the mini player, visualizers only (the stage) and whether the
     /// pointer is over it, pin on top, and the visualizer panel.
     pub color_picker: Option<crate::color_picker::Picker>,
@@ -473,6 +481,16 @@ pub fn tnum(size: f32, weight: u16, color: Rgba) -> TextStyle {
     TextStyle { tabular: true, ..style(size, weight, color) }
 }
 
+/// The gap around the floating player: from the window's bottom edge and from the panels either
+/// side of it.
+pub const PLAYER_MARGIN: f32 = 12.0;
+
+/// How much of the explorer's bottom the player covers, margin included - what a list must be
+/// able to scroll past so its last rows come out from under the glass.
+pub fn player_cover(s: &State) -> f32 {
+    (s.sizes.player + 2.0 * PLAYER_MARGIN) * s.player_shown.clamp(0.0, 1.0)
+}
+
 pub fn build(s: &State, t: &Theme, viewport: (f32, f32), other: Option<El<Action>>) -> El<Action> {
     // The shrunken windows are the whole window: no title bar, no sidebar.
     if s.mini_player {
@@ -512,16 +530,16 @@ pub fn build(s: &State, t: &Theme, viewport: (f32, f32), other: Option<El<Action
                 .min_h0()
                 .child(sidebar(s, t, viewport.1 - 38.0))
                 .child(
-                    // A page replaces the explorer; the transport stays, as it belongs to what
-                    // is playing rather than to the page.
+                    // A page replaces the explorer; the player floats over whichever is showing, as
+                    // it belongs to what is playing rather than to the page.
                     if s.view == View::Settings {
-                        col().grow().min_h0().child(crate::settings_page::page(s, t, &s.settings_values).grow()).child(transport(s, t, middle))
+                        col().grow().min_h0().pb(player_cover(s)).child(crate::settings_page::page(s, t, &s.settings_values).grow())
                     } else if s.view == View::Stats {
-                        col().grow().min_h0().child(crate::stats_page::page(s, t, middle)).child(transport(s, t, middle))
+                        col().grow().min_h0().pb(player_cover(s)).child(crate::stats_page::page(s, t, middle))
                     } else if s.view == View::Contracts {
-                        col().grow().min_h0().child(crate::contracts_page::page(s, t, middle)).child(transport(s, t, middle))
+                        col().grow().min_h0().pb(player_cover(s)).child(crate::contracts_page::page(s, t, middle))
                     } else if s.view == View::Downloading {
-                        col().grow().min_h0().child(crate::download_page::page(s, t, middle)).child(transport(s, t, middle))
+                        col().grow().min_h0().pb(player_cover(s)).child(crate::download_page::page(s, t, middle))
                     } else {
                         match (s.split, other) {
                             // Two panes over one transport: the one in the store's fields drawn
@@ -543,9 +561,8 @@ pub fn build(s: &State, t: &Theme, viewport: (f32, f32), other: Option<El<Action
                                             // The divider's grip, 7px over the border.
                                             .child(div().absolute(left - 3.0, 0.0).w(7.0).h_full().on(Action::PaneDivider)),
                                     )
-                                    .child(transport(s, t, middle))
                             }
-                            _ => col().grow().min_h0().child(pane_bar(s, t, false)).child(crate::table::table(s, t, viewport.1, middle)).child(transport(s, t, middle)),
+                            _ => col().grow().min_h0().child(pane_bar(s, t, false)).child(crate::table::table(s, t, viewport.1, middle)),
                         }
                     },
                 )
@@ -556,7 +573,16 @@ pub fn build(s: &State, t: &Theme, viewport: (f32, f32), other: Option<El<Action
         // 11px each, as `-right-[5px] w-[11px]` and its kin place them.
         .child(zone(Handle::Sidebar, z.sidebar - 6.0, 38.0, 11.0, viewport.1 - 38.0))
         .maybe(s.panel_open, |el| el.child(zone(Handle::Panel, viewport.0 - z.panel - 5.0, 38.0, 11.0, viewport.1 - 38.0)))
-        .child(zone(Handle::Player, z.sidebar, viewport.1 - z.player - 5.0, middle, 11.0))
+        // The player, floating over the explorer's bottom edge once something is loaded, and
+        // the grip along its top edge that sets its height.
+        .maybe(s.player_shown > 0.0, |el| {
+            let width = (middle - 2.0 * PLAYER_MARGIN).max(0.0);
+            let rest = viewport.1 - PLAYER_MARGIN - z.player;
+            // Below the window at 0, at rest at 1, the overshoot a few pixels above it.
+            let y = rest + (1.0 - s.player_shown) * (z.player + 2.0 * PLAYER_MARGIN);
+            el.child(transport(s, t, width).absolute(z.sidebar + PLAYER_MARGIN, y.round()))
+                .maybe(s.player_shown >= 1.0, |el| el.child(zone(Handle::Player, z.sidebar + PLAYER_MARGIN + 16.0, rest - 4.0, (width - 32.0).max(0.0), 9.0)))
+        })
         .children(crate::contracts_page::dialog(s, t, viewport))
         .children(crate::stem_dialog::dialog(s, t, viewport))
         .children(crate::fl_plugins::dialog(s, t, viewport))
@@ -969,7 +995,7 @@ fn sidebar(s: &State, t: &Theme, height: f32) -> El<Action> {
     }
     nav = nav.child(label("Quick access").mt(16.0)).child(div().h(4.0).shrink0());
     // The OS Downloads folder heads the list, ahead of the folders the user pinned.
-    nav = nav.child(row("pin", "Downloads".into(), 22.0, if s.view == View::Downloads { t.primary } else { dim }, s.view == View::Downloads, false, Action::Nav("downloads")));
+    nav = nav.child(drop_lit(row("pin", "Downloads".into(), 22.0, if s.view == View::Downloads { t.primary } else { dim }, s.view == View::Downloads, false, Action::Nav("downloads")), s, t, Action::Nav("downloads")));
     for (i, quick) in s.quick.iter().enumerate() {
         let here = s.view == View::Folder && s.quick_dirs.get(i).is_some_and(|d| d.as_deref() == Some(s.folder.path.as_str()));
         nav = nav.child(drop_lit(row("pin", quick.label.clone(), 22.0, if here { t.primary } else { dim }, here, false, Action::Quick(i)), s, t, Action::Quick(i)));
@@ -1163,7 +1189,25 @@ fn static_crumb(t: &Theme, glyph: &'static str, filled: bool, label: String) -> 
 
 /// One half of the split: its strip and its table.
 pub fn explorer_pane(s: &State, t: &Theme, window_height: f32, width: f32, active: bool) -> El<Action> {
-    col().min_h0().min_w(0.0).child(pane_bar(s, t, active)).child(crate::table::table(s, t, window_height, width))
+    let pane = col().min_h0().min_w(0.0).child(pane_bar(s, t, active)).child(crate::table::table(s, t, window_height, width));
+    if !s.drop_pane {
+        return pane;
+    }
+    // Lit as a folder row is, the whole half: a drop anywhere in it goes to its folder.
+    let ring = t.primary;
+    pane.overlay(std::rc::Rc::new(move |pm: &mut resvg::tiny_skia::PixmapMut, r: [f32; 4], scale: f32| {
+        let w = (2.0 * scale).max(1.0);
+        let mut paint = resvg::tiny_skia::Paint::default();
+        paint.set_color(ring.alpha(0.12).skia());
+        if let Some(rect) = resvg::tiny_skia::Rect::from_ltrb(r[0], r[1], r[2], r[3]) {
+            pm.fill_rect(rect, &paint, resvg::tiny_skia::Transform::identity(), None);
+        }
+        paint.set_color(ring.skia());
+        if let Some(rect) = resvg::tiny_skia::Rect::from_ltrb(r[0] + w / 2.0, r[1] + w / 2.0, r[2] - w / 2.0, r[3] - w / 2.0) {
+            let path = resvg::tiny_skia::PathBuilder::from_rect(rect);
+            pm.stroke_path(&path, &paint, &resvg::tiny_skia::Stroke { width: w, ..Default::default() }, resvg::tiny_skia::Transform::identity(), None);
+        }
+    }))
 }
 
 /// `PaneBar`. With the explorer split, the pane being worked in is marked by a line across the
@@ -1254,6 +1298,9 @@ fn pane_bar(s: &State, t: &Theme, active: bool) -> El<Action> {
 }
 
 /* ------------------------------------------------------------------ transport */
+
+/// How round the floating player's corners are.
+const PLAYER_RADIUS: f32 = 18.0;
 
 fn transport(s: &State, t: &Theme, width: f32) -> El<Action> {
     let now = s.now.as_ref();
@@ -1384,20 +1431,25 @@ fn transport(s: &State, t: &Theme, width: f32) -> El<Action> {
     let mut controls_half = col().w(s.sizes.split).min_w(0.0).items_center().justify_center().gap(8.0).clip().child(heading).child(controls);
     controls_half.style.flex_shrink = 1.0;
     controls_half.style.max_size.width = taffy::prelude::percent(1.0);
+    // A pane of frosted glass floating over the bottom of the explorer: what scrolls under it
+    // shows through, blurred, tinted with the card colour, a light rim around the edge and a
+    // shadow under it so it reads as lifted off the list.
     div()
+        .w(width)
         .h(s.sizes.player)
         .shrink0()
         .items_center()
-        .px(12.0)
+        .px(14.0)
         .gap(12.0)
-        .bg(t.card.alpha(0.5))
-        .border_t(t.border)
+        .rounded(PLAYER_RADIUS)
+        .glass(12.0)
+        .shadow(10.0, 28.0, 0.45)
+        // Light enough that the rows under it read as rows, blurred, rather than as a haze.
+        .bg(t.card.alpha(0.45))
+        .border(Rgba::rgb8(255, 255, 255).alpha(0.13), 1.0)
         .clip()
-        // The height handle: a 3px pill at `top: -1px` from the padding edge, which is the
-        // border box's top - where taffy measures from - and the strip's `overflow-hidden`
-        // cuts the row over the border away, leaving two pixels under it. Placed by
-        // arithmetic - see the sidebar's.
-        .child(div().absolute((width - 28.0) / 2.0, 0.0).w(28.0).h(3.0).rounded(1.5).bg(lit(s, t, Handle::Player)))
+        // The height grip, a pill along the top edge.
+        .child(div().absolute((width - 28.0) / 2.0, 4.0).w(28.0).h(3.0).rounded(1.5).bg(lit(s, t, Handle::Player)))
         .child(controls_half)
         // The boundary between the halves: `h-[70%]` of the strip inside its top border.
         .child(
@@ -1411,6 +1463,9 @@ fn transport(s: &State, t: &Theme, width: f32) -> El<Action> {
                 .child(div().w(2.0).h((s.sizes.player - 1.0) * 0.7).rounded(1.0).bg(split_line)),
         )
         .child(wave_half)
+        // Closing lets the track go, and the panel sinks back out of view. A column of its own
+        // at the end of the row, so the waveform never runs under it.
+        .child(col().h_full().pt(8.0).shrink0().child(div().size(20.0, 20.0).items_center().justify_center().rounded(10.0).hover_bg(t.accent).on(Action::ClosePlayer).child(icon("x", 12.0, t.muted_foreground))))
 }
 
 /// `formatHours`.

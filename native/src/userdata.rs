@@ -54,6 +54,9 @@ pub struct Settings {
     /// What a play queues: the file's folder, or the list on screen.
     pub queue_source: Option<String>,
     pub always_on_top: bool,
+    /// Draw the window with the graphics card (`hardwareAcceleration`); absent is off. Read at
+    /// launch: the renderer is chosen when the window is made.
+    pub hardware_acceleration: Option<bool>,
     /// Developer: the gate, and the switch that makes the next launch a new install.
     pub developer_mode: bool,
     pub reset_on_launch: bool,

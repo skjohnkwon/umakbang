@@ -28,6 +28,9 @@ tiny_http = "0.12"
 flate2 = "1.1.11"
 sha2 = "0.11.1"
 sha1 = "0.11.0"
+# The optional GPU renderer (Settings -> Window -> Hardware acceleration): DX12 on Windows,
+# Metal on a Mac, and nothing else - no Vulkan or OpenGL loaders in the process.
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "dx12", "metal", "wgsl"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 softbuffer = "0.4.8"

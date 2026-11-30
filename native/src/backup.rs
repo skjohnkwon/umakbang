@@ -21,9 +21,11 @@ pub type Mapping = BTreeMap<String, String>;
 
 /// Settings that describe this machine rather than how somebody works (`LOCAL_ONLY`): never
 /// exported, never imported.
-pub const LOCAL_ONLY: [&str; 16] = [
+pub const LOCAL_ONLY: [&str; 17] = [
     "roots", "recentRoots", "lastDir", "windowBounds", "windowMaximized", "visualizerOnly", "keyCommand", "lalalKey", "bundleExportDir", "outputDevice", "developerMode", "resetOnLaunch", "deviceId",
     "shareLibrary", "runInBackground", "nativeOutputDevice",
+    // Whether this machine's graphics card draws the window is a fact about the card.
+    "hardwareAcceleration",
 ];
 
 /// Settings that are paths on one machine (`MACHINE_PATH_SETTINGS`): left out of a sync.

@@ -142,6 +142,16 @@ impl App {
         self.data.absolute(&self.state.folder.path).map(PathBuf::from)
     }
 
+    /// The folder on screen as somewhere to put things: a library folder, or the Downloads
+    /// folder, which is on disk though not in the library. Paste and New folder used to ask
+    /// `here` alone, so in Downloads - the folder people file out of most - both were greyed.
+    pub(super) fn destination(&self) -> Option<PathBuf> {
+        match self.state.view {
+            View::Downloads => crate::files::downloads_dir(),
+            _ => self.here(),
+        }
+    }
+
     /// The selected rows, resolved to the disk.
     pub(super) fn target(&self) -> Target {
         let mut t = Target { paths: Vec::new(), dirs: Vec::new(), only: None, files: 0, playable: 0 };
@@ -181,7 +191,7 @@ impl App {
             self.state.selection.clear();
         }
         let target = self.target();
-        let here = self.here();
+        let here = self.destination();
         let clipboard = !self.file_clipboard.1.is_empty() || !crate::clipboard::read_files().is_empty();
         let mut items = Vec::new();
         let item = |icon: &'static str, label: &str, shortcut: Option<&str>, enabled: bool, cmd: Cmd| MenuItem::Item {
@@ -557,7 +567,7 @@ impl App {
                 }
             }
             Cmd::MoveToChosen => {
-                if let Some(dir) = crate::dialogs::pick_folder("Move to", self.here().as_deref(), self.hwnd()) {
+                if let Some(dir) = crate::dialogs::pick_folder("Move to", self.destination().as_deref(), self.hwnd()) {
                     self.run(Cmd::MoveTo(dir));
                 }
             }
@@ -646,13 +656,13 @@ impl App {
                 }
             }
             Cmd::Reveal => {
-                let path = target.paths.first().cloned().or_else(|| self.here());
+                let path = target.paths.first().cloned().or_else(|| self.destination());
                 if let Some(path) = path {
                     reveal(&path, !target.paths.is_empty());
                 }
             }
             Cmd::CopyPath => {
-                let text: Vec<String> = if target.paths.is_empty() { self.here().into_iter().map(|p| p.to_string_lossy().into_owned()).collect() } else { target.paths.iter().map(|p| p.to_string_lossy().into_owned()).collect() };
+                let text: Vec<String> = if target.paths.is_empty() { self.destination().into_iter().map(|p| p.to_string_lossy().into_owned()).collect() } else { target.paths.iter().map(|p| p.to_string_lossy().into_owned()).collect() };
                 set_text(&text.join("\r\n"));
             }
             Cmd::CopyName => {
@@ -1014,6 +1024,9 @@ impl App {
             self.state.focus = selected.iter().next().copied();
             self.state.selection = selected;
         }
+        // With the explorer split, the other half may show either end of what just happened -
+        // and it is the destination whenever rows were dragged across to it.
+        self.refresh_parked();
     }
 
     /// Ratings, tags, notes and the detected tempo and key follow a file - or everything under
@@ -1165,14 +1178,14 @@ impl App {
             Key::Character(c) if !ctrl && c.eq_ignore_ascii_case("t") && has_selection => Cmd::Tags,
             Key::Named(NamedKey::F2) if self.state.selection.len() == 1 => Cmd::Rename,
             Key::Named(NamedKey::Enter) if ctrl && self.state.selection.len() == 1 => Cmd::Rename,
-            Key::Character(c) if ctrl && shift && c.eq_ignore_ascii_case("n") => match self.here() {
+            Key::Character(c) if ctrl && shift && c.eq_ignore_ascii_case("n") => match self.destination() {
                 Some(dir) => Cmd::NewFolder(dir),
                 None => return false,
             },
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("c") && has_selection => Cmd::Copy,
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("x") && has_selection => Cmd::Cut,
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("d") && has_selection => Cmd::Duplicate,
-            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => match self.here() {
+            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => match self.destination() {
                 Some(dir) => Cmd::Paste(dir),
                 None => return false,
             },

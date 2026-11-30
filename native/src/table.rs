@@ -69,8 +69,10 @@ pub fn max_scroll_x(columns: &[Column], pane: f32) -> f32 {
 
 /// The table body's visible height: what is left between the pane bar and the transport, less
 /// the header and the horizontal scrollbar's gutter.
-pub fn body_height(window_height: f32, player: f32) -> f32 {
-    (window_height - 38.0 - 30.0 - HEADER - player - SCROLLBAR).max(0.0)
+/// The rows' height that is in clear view: the window less the chrome above the table, its
+/// horizontal scrollbar, and `covered` - what floats over its bottom (the player).
+pub fn body_height(window_height: f32, covered: f32) -> f32 {
+    (window_height - 38.0 - 30.0 - HEADER - covered - SCROLLBAR).max(0.0)
 }
 
 /// `rampText`: a value's place on the visualizer ramp, mixed with a fifth of the foreground so
@@ -93,11 +95,15 @@ fn value(content: String, style: TextStyle, right: bool, pr: f32) -> El<Action> 
 }
 
 pub fn table(s: &State, t: &Theme, window_height: f32, pane: f32) -> El<Action> {
-    let body_height = body_height(window_height, s.sizes.player);
+    // Rows are laid out to the window's bottom, under the floating player, so the glass has the
+    // list to show through; the scrollbars and the scroll range stop where the player starts.
+    let covered = crate::screen::player_cover(s);
+    let full = body_height(window_height, 0.0);
+    let body_height = body_height(window_height, covered);
     let total = row_count(s);
     let row_width = columns_width(&s.columns).max(pane - SCROLLBAR);
     let first = (s.scroll / ROW).floor().max(0.0) as usize;
-    let shown = (body_height / ROW).ceil() as usize + 1;
+    let shown = (full / ROW).ceil() as usize + 1;
     let wave = s.visuals.borrow().palette.wave.clone();
 
     let mut content = div().w(row_width).h(total as f32 * ROW).ml(-s.scroll_x);
@@ -125,9 +131,10 @@ pub fn table(s: &State, t: &Theme, window_height: f32, pane: f32) -> El<Action> 
         .grow()
         .min_h0()
         .child(inner)
-        .overlay(scrollbars(t, s.scroll, s.scroll_x, total as f32 * ROW, body_height, content_width))
+        .overlay(scrollbars(t, s.scroll, s.scroll_x, total as f32 * ROW, body_height, content_width, covered))
         .bar("table", false, total as f32 * ROW + HEADER, body_height + HEADER, SCROLLBAR)
         .bar("table_x", true, content_width, pane - SCROLLBAR, SCROLLBAR)
+        .bars_short(covered)
 }
 
 /* ------------------------------------------------------------------ header */
@@ -261,7 +268,7 @@ fn chips(t: &Theme, tags: Option<&Vec<String>>) -> Option<El<Action>> {
 #[allow(clippy::too_many_arguments)]
 fn file_cell(s: &State, t: &Theme, wave: &[Rgba], id: ColumnId, row: usize, at: usize, file: &crate::library::FileRow, meta: &FileMeta, hovered: bool, current: bool) -> El<Action> {
     let muted = t.muted_foreground;
-    let base = if s.gone.contains(&file.path) { muted.alpha(0.45) } else if file.playable { t.foreground } else { muted };
+    let base = if file.playable { t.foreground } else { muted };
     match id {
         ColumnId::Name => {
             let lead = if current {
@@ -385,9 +392,11 @@ fn folder_cell(s: &State, t: &Theme, wave: &[Rgba], id: ColumnId, folder: &crate
 /// The table's scrollbars: vertical down the whole table (the header is sticky inside the same
 /// scroller in the Electron app), horizontal along the bottom when the columns run wider than
 /// the pane.
-fn scrollbars(t: &Theme, scroll: f32, scroll_x: f32, content: f32, viewport: f32, width: f32) -> Painter {
+fn scrollbars(t: &Theme, scroll: f32, scroll_x: f32, content: f32, viewport: f32, width: f32, covered: f32) -> Painter {
     let color = t.border;
     Rc::new(move |pm: &mut PixmapMut, r: [f32; 4], scale: f32| {
+        // Both bars end above whatever floats over the table's bottom.
+        let r = [r[0], r[1], r[2], r[3] - covered * scale];
         let bottom_bar = SCROLLBAR * scale;
         scrollbar_v(pm, [r[0], r[1], r[2], r[3] - bottom_bar], content + HEADER, viewport + HEADER, scroll, color, scale);
         let pane = (r[2] - r[0]) / scale;
