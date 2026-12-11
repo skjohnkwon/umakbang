@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 /// One library file, as much of it as the page reads.
 #[derive(Clone, Debug)]
 pub struct Row {
+    pub path: String,
     pub flp: bool,
     pub audio: bool,
     pub rel_dir: String,
@@ -38,6 +39,31 @@ pub const RANGES: [(&str, &str); 7] = [
     ("YTD", "the year so far"),
 ];
 
+/// The stretch a range is compared with: the same length immediately before it, or for the
+/// year so far, the same days last year. `None` for all time, which has nothing before it.
+pub fn previous_bounds(index: usize, today: f64) -> Option<(f64, f64)> {
+    let (start, end) = range_bounds(index, today)?;
+    let p = parts(end)?;
+    if index == 6 {
+        return Some((midnight(p.year - 1, 1, 1), midnight(p.year - 1, p.month, p.day)));
+    }
+    let length = days_in_range(&[], start, end).len() as i64;
+    Some((add_days(start, -length), add_days(start, -1)))
+}
+
+/// How a sentence names the stretch `previous_bounds` gives.
+pub fn previous_name(index: usize) -> &'static str {
+    match index {
+        1 => "the 7 days before",
+        2 => "the month before",
+        3 => "the 3 months before",
+        4 => "the 6 months before",
+        5 => "the year before",
+        6 => "this point last year",
+        _ => "",
+    }
+}
+
 /// `rangeBounds`: local midnights, inclusive, anchored to today; `None` is all time.
 pub fn range_bounds(index: usize, today: f64) -> Option<(f64, f64)> {
     let end = start_of_day(today);
@@ -61,11 +87,20 @@ pub struct Day {
     pub hours: f64,
 }
 
+/// One project, for the "Most worked on" list.
 #[derive(Clone, Debug, Default)]
-pub struct Month {
-    pub label: String,
-    pub count: u32,
+pub struct Project {
+    pub name: String,
+    pub path: String,
+    pub folder: String,
+    pub created: Option<f64>,
+    /// As FL Studio recorded it, and as counted (capped at the fence).
     pub hours: f64,
+    pub capped_hours: f64,
+    /// The tempo the project states, when it last changed on disk, and its size.
+    pub bpm: Option<f64>,
+    pub saved: f64,
+    pub size: i64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -87,11 +122,20 @@ pub struct Stats {
     /// Days with activity only, ascending.
     pub daily: Vec<Day>,
     pub best_day: Option<Day>,
-    pub timeline: Vec<Month>,
     pub weekday: [u32; 7],
     pub hour: [u32; 24],
     pub heat: [[u32; 24]; 7],
     pub histogram: Vec<(&'static str, u32)>,
+    /// Every counted project in the range with any time recorded, newest first.
+    pub projects: Vec<Project>,
+    /// Days a project was started on, and how many days the range spans.
+    pub active_days: usize,
+    pub span_days: usize,
+    /// The longest run of consecutive days with a project started, and the run ending today
+    /// (or yesterday, since today may not have started yet).
+    pub longest_streak: usize,
+    pub longest_streak_end: Option<f64>,
+    pub current_streak: usize,
 }
 
 const HIST_BOUNDS: [f64; 11] = [0.0, 15.0, 30.0, 45.0, 60.0, 90.0, 120.0, 180.0, 240.0, 330.0, f64::INFINITY];
@@ -129,22 +173,22 @@ fn quantile(sorted: &[f64], q: f64) -> f64 {
 /// `computeStats`.
 pub fn compute(rows: &[Row], range: Option<(f64, f64)>) -> Stats {
     let start_ms = midnight(ANALYSIS_START_YEAR, 1, 1);
-    // (seconds, created, backup) for every project with a time record.
-    let all: Vec<(f64, Option<f64>, bool)> = rows
+    // (seconds, created, backup, row) for every project with a time record.
+    let all: Vec<(f64, Option<f64>, bool, &Row)> = rows
         .iter()
         .filter(|r| r.flp)
-        .filter_map(|r| Some((r.seconds?, r.created.filter(|c| *c >= start_ms), is_backup(r))))
+        .filter_map(|r| Some((r.seconds?, r.created.filter(|c| *c >= start_ms), is_backup(r), r)))
         .collect();
     let end_exclusive = range.map(|(_, end)| add_days(end, 1));
-    let records: Vec<&(f64, Option<f64>, bool)> = all
+    let records: Vec<&(f64, Option<f64>, bool, &Row)> = all
         .iter()
-        .filter(|(_, created, _)| match (range, created) {
+        .filter(|(_, created, _, _)| match (range, created) {
             (None, _) => true,
             (Some((start, _)), Some(c)) => *c >= start && *c < end_exclusive.unwrap_or(f64::INFINITY),
             (Some(_), None) => false,
         })
         .collect();
-    let counted: Vec<&&(f64, Option<f64>, bool)> = records.iter().filter(|r| !r.2).collect();
+    let counted: Vec<&&(f64, Option<f64>, bool, &Row)> = records.iter().filter(|r| !r.2).collect();
     let times: Vec<f64> = counted.iter().map(|r| r.0).collect();
     let mut sorted = times.clone();
     sorted.sort_by(|a, b| a.total_cmp(b));
@@ -169,7 +213,6 @@ pub fn compute(rows: &[Row], range: Option<(f64, f64)>) -> Stats {
     };
 
     let mut per_year: BTreeMap<i64, (u32, f64)> = BTreeMap::new();
-    let mut per_month: BTreeMap<(i64, i64), (u32, f64)> = BTreeMap::new();
     let mut per_day: BTreeMap<i64, Day> = BTreeMap::new();
     for record in counted.iter().filter(|r| r.1.is_some()) {
         let created = record.1.unwrap_or_default();
@@ -179,9 +222,6 @@ pub fn compute(rows: &[Row], range: Option<(f64, f64)>) -> Stats {
         let year = per_year.entry(p.year).or_default();
         year.0 += 1;
         year.1 += capped;
-        let month = per_month.entry((p.year, p.month)).or_default();
-        month.0 += 1;
-        month.1 += capped;
         let day_ms = midnight(p.year, p.month, p.day);
         let day = per_day.entry(day_ms as i64).or_insert(Day { ms: day_ms, ..Default::default() });
         day.count += 1;
@@ -193,19 +233,6 @@ pub fn compute(rows: &[Row], range: Option<(f64, f64)>) -> Stats {
         s.last_created = Some(s.last_created.map_or(created, |l| l.max(created)));
     }
     s.years = per_year.iter().map(|(y, (c, sec))| (*y, *c, sec / 3600.0)).collect();
-    // Month gaps filled, so the timeline reads as continuous time.
-    if let (Some(first), Some(last)) = (per_month.keys().next().copied(), per_month.keys().last().copied()) {
-        let (mut y, mut m) = first;
-        while (y, m) <= last {
-            let (count, seconds) = per_month.get(&(y, m)).copied().unwrap_or_default();
-            s.timeline.push(Month { label: format!("{} {y}", MONTH_NAMES[m as usize - 1]), count, hours: seconds / 3600.0 });
-            m += 1;
-            if m > 12 {
-                m = 1;
-                y += 1;
-            }
-        }
-    }
     s.daily = per_day.into_values().collect();
     // Ties go to the earlier day: the record stands until it is beaten.
     s.best_day = s.daily.iter().fold(None, |best: Option<Day>, d| if best.is_none_or(|b| d.count > b.count) { Some(*d) } else { best });
@@ -221,7 +248,170 @@ pub fn compute(rows: &[Row], range: Option<(f64, f64)>) -> Stats {
         s.median_minutes = quantile(&non_zero, 0.5) / 60.0;
         s.mean_minutes = non_zero.iter().sum::<f64>() / non_zero.len() as f64 / 60.0;
     }
+
+    // Longest first by counted time, then by what was recorded: past the fence every project
+    // counts the same, and the one left open longest is still the one worked on longest.
+    s.projects = counted
+        .iter()
+        .filter(|r| r.0 > 0.0)
+        .map(|r| {
+            let name = r.3.name.strip_suffix(".flp").or_else(|| r.3.name.strip_suffix(".FLP")).unwrap_or(&r.3.name).to_string();
+            Project {
+                name,
+                path: r.3.path.clone(),
+                folder: r.3.rel_dir.clone(),
+                created: r.1,
+                hours: r.0 / 3600.0,
+                capped_hours: cap(r.0) / 3600.0,
+                bpm: r.3.bpm.filter(|b| *b > 0.0),
+                saved: r.3.mtime,
+                size: r.3.size,
+            }
+        })
+        .collect();
+    // Newest first: the order a short range is read in. A longer one sorts its own copy.
+    s.projects.sort_by(|a, b| b.created.unwrap_or(0.0).total_cmp(&a.created.unwrap_or(0.0)));
+
+    // Days with a project, over the days the range spans (all time: the first project to today).
+    let today = start_of_day(localtime::now());
+    s.active_days = s.daily.len();
+    s.span_days = match range {
+        Some((start, end)) => days_in_range(&[], start, end).len(),
+        None => s.first_created.map_or(0, |first| days_in_range(&[], start_of_day(first), today).len()),
+    };
+    let (mut run, mut previous) = (0usize, None::<f64>);
+    for day in &s.daily {
+        run = if previous.is_some_and(|p| add_days(p, 1) as i64 == day.ms as i64) { run + 1 } else { 1 };
+        if run > s.longest_streak {
+            s.longest_streak = run;
+            s.longest_streak_end = Some(day.ms);
+        }
+        previous = Some(day.ms);
+    }
+    if let Some(last) = previous {
+        if last as i64 == today as i64 || add_days(last, 1) as i64 == today as i64 {
+            s.current_streak = run;
+        }
+    }
     s
+}
+
+/// Every year a counted project was created in, oldest first: what the year picker offers.
+pub fn project_years(rows: &[Row]) -> Vec<i64> {
+    let start_ms = midnight(ANALYSIS_START_YEAR, 1, 1);
+    let mut years: Vec<i64> = rows
+        .iter()
+        .filter(|r| r.flp && r.seconds.is_some() && !is_backup(r))
+        .filter_map(|r| r.created.filter(|c| *c >= start_ms).and_then(parts).map(|p| p.year))
+        .collect();
+    years.sort_unstable();
+    years.dedup();
+    years
+}
+
+/// A calendar year as a range, ending today if it has not ended yet, and the stretch it is
+/// compared with: the same days of the year before.
+pub fn year_bounds(year: i64, today: f64) -> ((f64, f64), (f64, f64)) {
+    let end = midnight(year, 12, 31).min(start_of_day(today));
+    let p = parts(end).map_or((12, 31), |p| (p.month, p.day));
+    ((midnight(year, 1, 1), end), (midnight(year - 1, 1, 1), midnight(year - 1, p.0, p.1)))
+}
+
+/// A slice of time as a sentence names it, the stretch it is compared with, and how that one
+/// is named: a whole year or month by its name, a single day by its date, anything else as
+/// its two ends. A year or month still running ends today, and is compared with the same
+/// days of the one before.
+pub fn describe_slice(start: f64, end: f64, today: f64) -> (String, (f64, f64), String) {
+    let (Some(a), Some(b)) = (parts(start), parts(end)) else { return (String::new(), (start, end), String::new()) };
+    let today = start_of_day(today);
+    let month_end = |y: i64, m: i64| add_days(midnight(y, m + 1, 1), -1);
+    let reaches = |last: f64| end as i64 == last as i64 || (end as i64 == today as i64 && end < last);
+    if a.month == 1 && a.day == 1 && a.year == b.year && reaches(midnight(a.year, 12, 31)) {
+        let (_, previous) = year_bounds(a.year, today);
+        let whole = end as i64 == midnight(a.year, 12, 31) as i64;
+        let name = if whole { (a.year - 1).to_string() } else { format!("the same days of {}", a.year - 1) };
+        return (a.year.to_string(), previous, name);
+    }
+    if a.day == 1 && (a.year, a.month) == (b.year, b.month) && reaches(month_end(a.year, a.month)) {
+        let before = midnight(a.year, a.month - 1, 1);
+        let bp = parts(before).map_or((a.year, a.month), |p| (p.year, p.month));
+        let last = add_days(before, (b.day - 1).min(parts(month_end(bp.0, bp.1)).map_or(27, |p| p.day - 1)));
+        return (format!("{} {}", MONTH_NAMES[a.month as usize - 1], a.year), (before, last), format!("{} {}", MONTH_NAMES[bp.1 as usize - 1], bp.0));
+    }
+    let length = days_in_range(&[], start, end).len() as i64;
+    let previous = (add_days(start, -length), add_days(start, -1));
+    if start as i64 == end as i64 {
+        return (localtime::format_day(start, true, true), previous, "the day before".into());
+    }
+    let label = if a.year == b.year {
+        format!("{} – {}", localtime::format_day(start, false, false), localtime::format_day(end, true, false))
+    } else {
+        format!("{} – {}", localtime::format_day(start, true, false), localtime::format_day(end, true, false))
+    };
+    (label, previous, format!("the {length} days before"))
+}
+
+/// How finely "Over time" divides its range.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Grain {
+    Day,
+    Week,
+    Month,
+}
+
+/// The grain that gives a range a readable number of bars: days for a week or a month,
+/// weeks up to half a year, months beyond.
+pub fn grain_for(span_days: usize) -> Grain {
+    match span_days {
+        0..=45 => Grain::Day,
+        46..=200 => Grain::Week,
+        _ => Grain::Month,
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Bucket {
+    pub label: String,
+    pub caption: String,
+    pub count: u32,
+    pub hours: f64,
+    /// The first and last day it covers, local midnights: what a click or a drag slices to.
+    pub start: f64,
+    pub end: f64,
+}
+
+/// `daily` folded into consecutive days, weeks (from Monday) or months between `start` and
+/// `end`, the quiet ones included so a gap reads as a gap.
+pub fn buckets(daily: &[Day], start: f64, end: f64, grain: Grain) -> Vec<Bucket> {
+    let mut out: Vec<(i64, Bucket)> = Vec::new();
+    for day in days_in_range(daily, start, end) {
+        let Some(p) = parts(day.ms) else { continue };
+        let (key, label, caption) = match grain {
+            Grain::Day => (day.ms as i64, if days_in_range(&[], start, end).len() <= 7 { localtime::WEEKDAY_NAMES[p.weekday].to_string() } else { p.day.to_string() }, localtime::format_day(day.ms, true, true)),
+            Grain::Week => {
+                let monday = add_days(day.ms, -(p.weekday as i64));
+                (monday as i64, localtime::format_day(monday, false, false), format!("Week of {}", localtime::format_day(monday, true, false)))
+            }
+            Grain::Month => {
+                let years = parts(start).zip(parts(end)).is_some_and(|(a, b)| b.year - a.year >= 2);
+                let label = match (years, p.month) {
+                    (true, 1) => p.year.to_string(),
+                    (true, _) => String::new(),
+                    (false, _) => MONTH_NAMES[p.month as usize - 1].to_string(),
+                };
+                (p.year * 12 + p.month, label, format!("{} {}", MONTH_NAMES[p.month as usize - 1], p.year))
+            }
+        };
+        match out.last_mut() {
+            Some((k, bucket)) if *k == key => {
+                bucket.count += day.count;
+                bucket.hours += day.hours;
+                bucket.end = day.ms;
+            }
+            _ => out.push((key, Bucket { label, caption, count: day.count, hours: day.hours, start: day.ms, end: day.ms })),
+        }
+    }
+    out.into_iter().map(|(_, b)| b).collect()
 }
 
 /// `daysInRange`: a dense run of days, so a quiet stretch reads as a gap.
@@ -293,8 +483,9 @@ pub fn format_hours(hours: f64) -> String {
     if hours < 1.0 {
         return format!("{}m", (hours * 60.0).round());
     }
-    let whole = hours.floor();
-    let minutes = ((hours - whole) * 60.0).round();
+    // Rounded as whole minutes first, or 6.995 hours reads "6h 60m".
+    let total = (hours * 60.0).round();
+    let (whole, minutes) = ((total / 60.0).floor(), total % 60.0);
     if whole >= 100.0 {
         return format!("{}h", thousands(hours.round() as i64));
     }
@@ -391,26 +582,43 @@ fn strip_render_suffix(stem: &str) -> &str {
 
 /// `computeMusicStats`: tempo from the projects, key from the audio folded per work, both
 /// leaving out the folders that are not your own work.
-pub fn compute_music(rows: &[Row], range: Option<(f64, f64)>, exclude: &[String]) -> Music {
-    let end_exclusive = range.map(|(_, end)| add_days(end, 1)).unwrap_or(0.0);
-    let in_range = |ms: f64| range.is_none_or(|(start, _)| ms >= start && ms < end_exclusive);
-    let mut m = Music::default();
-    let mut tempo_counts: HashMap<i64, u32> = HashMap::new();
-    let mut bpms = Vec::new();
+/// What the Stats page reads, with everything that does not depend on the dates already
+/// done: the projects picked out of the whole library, renders folded into works, keys paired,
+/// excluded folders dropped. Built once per library read, so moving a window across the
+/// timeline is a pass over a few thousand numbers rather than over every file - measured on
+/// the real library, a recompute went from ~110ms to a few.
+#[derive(Default)]
+pub struct Baked {
+    /// Every project row, backups included (they are counted as excluded).
+    pub projects: Vec<Row>,
+    pub music: MusicBake,
+    pub years: Vec<i64>,
+}
+
+#[derive(Default)]
+pub struct MusicBake {
+    library_with_tempo: usize,
+    library_with_key: usize,
+    /// A project's start and its tempo, rounded.
+    tempos: Vec<(Option<f64>, i64)>,
+    /// A work's date (its largest render's mtime) and its key as a relative pair.
+    works: Vec<(f64, Option<String>)>,
+}
+
+pub fn bake(rows: &[Row], exclude: &[String]) -> Baked {
+    let projects: Vec<Row> = rows.iter().filter(|r| r.flp).cloned().collect();
+    let years = project_years(&projects);
+    Baked { projects, music: bake_music(rows, exclude), years }
+}
+
+fn bake_music(rows: &[Row], exclude: &[String]) -> MusicBake {
+    let mut m = MusicBake::default();
     let mut works: HashMap<String, (&Row, Option<String>)> = HashMap::new();
     for row in rows {
         if row.flp && !is_backup(row) && !under_any(&row.rel_dir, exclude) {
             if let Some(bpm) = row.bpm.filter(|b| *b > 0.0) {
                 m.library_with_tempo += 1;
-                match row.created {
-                    Some(c) if in_range(c) => {}
-                    None if range.is_none() => {}
-                    _ => continue,
-                }
-                m.with_tempo += 1;
-                let rounded = bpm.round() as i64;
-                *tempo_counts.entry(rounded).or_default() += 1;
-                bpms.push(rounded);
+                m.tempos.push((row.created, bpm.round() as i64));
             }
             continue;
         }
@@ -434,18 +642,42 @@ pub fn compute_music(rows: &[Row], range: Option<(f64, f64)>, exclude: &[String]
             }
         }
     }
-    let mut key_counts: HashMap<String, u32> = HashMap::new();
-    for (row, key) in works.values() {
+    for (row, key) in works.into_values() {
         if key.is_some() {
             m.library_with_key += 1;
         }
-        if !in_range(row.mtime) {
+        m.works.push((row.mtime, key.map(|k| crate::keys::relative_pair(&k))));
+    }
+    m
+}
+
+
+/// The music figures for a range, from the baked works and tempos.
+pub fn music_in(bake: &MusicBake, range: Option<(f64, f64)>) -> Music {
+    let end_exclusive = range.map(|(_, end)| add_days(end, 1)).unwrap_or(0.0);
+    let in_range = |ms: f64| range.is_none_or(|(start, _)| ms >= start && ms < end_exclusive);
+    let mut m = Music { library_with_tempo: bake.library_with_tempo, library_with_key: bake.library_with_key, ..Music::default() };
+    let mut tempo_counts: HashMap<i64, u32> = HashMap::new();
+    let mut bpms = Vec::new();
+    for (created, rounded) in &bake.tempos {
+        match created {
+            Some(c) if in_range(*c) => {}
+            None if range.is_none() => {}
+            _ => continue,
+        }
+        m.with_tempo += 1;
+        *tempo_counts.entry(*rounded).or_default() += 1;
+        bpms.push(*rounded);
+    }
+    let mut key_counts: HashMap<String, u32> = HashMap::new();
+    for (mtime, pair) in &bake.works {
+        if !in_range(*mtime) {
             continue;
         }
         m.audio += 1;
-        if let Some(key) = key {
+        if let Some(pair) = pair {
             m.with_key += 1;
-            *key_counts.entry(crate::keys::relative_pair(key)).or_default() += 1;
+            *key_counts.entry(pair.clone()).or_default() += 1;
         }
     }
     m.keys = key_counts.iter().map(|(k, c)| (k.clone(), *c)).collect();
@@ -480,11 +712,6 @@ pub fn hour_label(hour: usize) -> String {
         h if h < 12 => format!("{h}a"),
         h => format!("{}p", h - 12),
     }
-}
-
-/// `toLocaleDateString(undefined, { month: 'short', year: 'numeric' })`: "Jan 2018".
-pub fn month_year(ms: f64) -> String {
-    localtime::parts(ms).map_or(String::new(), |p| format!("{} {}", MONTH_NAMES[p.month as usize - 1], p.year))
 }
 
 #[cfg(test)]

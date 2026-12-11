@@ -453,6 +453,32 @@ fn main() {
         Ok(page) if page.starts_with("stats") => {
             app.show_view(screen::View::Stats);
             app.state.stats.scroll = page.trim_start_matches("stats").trim_start_matches(':').parse().unwrap_or(0.0);
+            // `UMAKBANG_STATS=<range index>` or `y<year>`: that range, or that year sliced out.
+            match std::env::var("UMAKBANG_STATS").as_deref() {
+                Ok(year) if year.starts_with('y') => {
+                    if let Ok(year) = year[1..].parse::<i64>() {
+                        app.state.stats.slice = Some(stats::year_bounds(year, localtime::now()).0);
+                        app.refresh_stats(false);
+                    }
+                }
+                Ok(index) => {
+                    if let Ok(index) = index.parse::<usize>() {
+                        app.state.stats.range = index;
+                        app.refresh_stats(false);
+                    }
+                }
+                Err(_) => {}
+            }
+            // `UMAKBANG_STATS_WINDOW=<first>,<last>`: that window on the timeline, after timing
+            // sixty one-bar moves of it - what a scrub costs.
+            if let Some((a, b)) = std::env::var("UMAKBANG_STATS_WINDOW").ok().and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)))) {
+                let started = std::time::Instant::now();
+                for step in 0..60 {
+                    app.test_stats_window(Some((a + step % 2, b + step % 2)));
+                }
+                eprintln!("60 window moves in {:.1}ms", started.elapsed().as_secs_f64() * 1000.0);
+                app.test_stats_window(Some((a, b)));
+            }
         }
         Ok(section) if section.starts_with("settings") => {
             app.show_view(screen::View::Settings);

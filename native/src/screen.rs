@@ -47,6 +47,14 @@ pub enum Action {
     /// under the pointer.
     StatsRange(usize),
     StatsMetric(u8, bool),
+    /// A year picked on the Stats page, from its picker or its By year list.
+    StatsYear(i64),
+    /// A project on the Stats page, by its place in the range's list: find it in the library.
+    StatsOpen(usize),
+    /// The window on the timeline becomes the range the timeline spans.
+    StatsZoom,
+    /// The window goes (true), or the zoomed range and the window both do (false).
+    StatsClear(bool),
     Chart(u8),
     /// The YT2MP3 page: close, link, install, download, stop, format, bitrate; and Show for
     /// the folder (None) or one of this sitting's files.

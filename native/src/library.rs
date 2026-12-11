@@ -351,6 +351,7 @@ impl Library {
             let ext: String = row.get(2)?;
             let kind: String = row.get(3)?;
             Ok(crate::stats::Row {
+                path: path.clone(),
                 flp: ext == "flp",
                 audio: kind == "audio",
                 name: row.get(1)?,

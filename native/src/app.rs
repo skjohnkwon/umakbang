@@ -318,7 +318,10 @@ pub struct App {
     key_testing: bool,
     analysed: HashSet<String>,
     /// The rows the Stats page counts, read once per visit and after a scan.
-    stat_rows: Option<Rc<Vec<crate::stats::Row>>>,
+    /// The Stats page's library, baked: read and folded once, then sliced by date per frame.
+    stat_bake: Option<Rc<crate::stats::Baked>>,
+    /// The range the timeline spans, with its figures and bars: unchanged while a window moves.
+    stat_base: Option<StatBase>,
     pub downloader: Option<crate::youtube::Downloader>,
     /// The folder holding `umakbang-data.json`: the profile everything else sits beside.
     pub user_data: PathBuf,
@@ -588,7 +591,8 @@ impl App {
             compared: std::collections::HashMap::new(),
             key_testing: false,
             analysed: HashSet::new(),
-            stat_rows: None,
+            stat_bake: None,
+            stat_base: None,
             downloader: None,
             user_data: PathBuf::new(),
             row_drag: None,
@@ -3649,16 +3653,106 @@ impl App {
         }
     }
 
-    /// The Stats page's figures for the chosen range; `reload` reads the library again.
-    fn refresh_stats(&mut self, reload: bool) {
-        if reload || self.stat_rows.is_none() {
-            self.stat_rows = Some(Rc::new(self.library.stat_rows(&self.data.detected_key)));
+    /// The Stats page's figures for the chosen range or slice, and for the stretch before it
+    /// that the tiles compare with; `reload` reads the library again.
+    pub(crate) fn refresh_stats(&mut self, reload: bool) {
+        use crate::stats;
+        let started = Instant::now();
+        if reload || self.stat_bake.is_none() {
+            let rows = self.library.stat_rows(&self.data.detected_key);
+            self.stat_bake = Some(Rc::new(stats::bake(&rows, &self.data.settings.random_exclude_dirs)));
+            self.stat_base = None;
         }
-        let Some(rows) = self.stat_rows.clone() else { return };
-        let range = crate::stats::range_bounds(self.state.stats.range, crate::localtime::now());
-        let stats = crate::stats::compute(&rows, range);
-        let music = crate::stats::compute_music(&rows, range, &self.data.settings.random_exclude_dirs);
-        self.state.stats.figures = Some(Rc::new(crate::stats_page::Figures { stats, music }));
+        let Some(bake) = self.stat_bake.clone() else { return };
+        let today = crate::localtime::now();
+        let index = self.state.stats.range;
+        let (base, base_previous, base_label, base_previous_label) = match self.state.stats.slice {
+            Some((start, end)) => {
+                let (label, previous, previous_label) = stats::describe_slice(start, end, today);
+                (Some((start, end)), Some(previous), label, previous_label)
+            }
+            None => (stats::range_bounds(index, today), stats::previous_bounds(index, today), stats::RANGES[index.min(stats::RANGES.len() - 1)].1.to_string(), stats::previous_name(index).to_string()),
+        };
+        // The timeline is worked out once per range, not per window: it is what stays still.
+        if self.stat_base.as_ref().is_none_or(|b| b.range != base) {
+            let moved = self.stat_base.as_ref().is_some_and(|b| b.range != base);
+            let overview = stats::compute(&bake.projects, base);
+            let bounds = base.or_else(|| overview.first_created.map(|a| (crate::localtime::start_of_day(a), crate::localtime::start_of_day(today))));
+            let grain = stats::grain_for(overview.span_days.max(1));
+            let timeline = Rc::new(bounds.map(|(a, b)| stats::buckets(&overview.daily, a, b, grain)).unwrap_or_default());
+            let previous = base_previous.map(|p| stats::compute(&bake.projects, Some(p)));
+            let music = stats::music_in(&bake.music, base);
+            self.stat_base = Some(StatBase { range: base, overview, previous, music, timeline, grain });
+            // A window means bars of the old timeline; on a reread of the same one it stays.
+            if moved {
+                self.state.stats.window = None;
+                self.state.stats.scrub = None;
+            }
+        }
+        let Some(b) = self.stat_base.as_ref() else { return };
+        let n = b.timeline.len();
+        let window = self.state.stats.window.filter(|(_, last)| *last < n).map(|(first, last)| (b.timeline[first].start, b.timeline[last].end));
+        self.state.stats.window = self.state.stats.window.filter(|(_, last)| *last < n);
+        let figures = match window {
+            Some(range) => {
+                let (label, previous, previous_label) = stats::describe_slice(range.0, range.1, today);
+                crate::stats_page::Figures {
+                    stats: stats::compute(&bake.projects, Some(range)),
+                    music: stats::music_in(&bake.music, Some(range)),
+                    previous: Some(stats::compute(&bake.projects, Some(previous))),
+                    years: bake.years.clone(),
+                    label,
+                    previous_label,
+                    all: false,
+                    timeline: b.timeline.clone(),
+                    grain: b.grain,
+                    base_label,
+                }
+            }
+            None => crate::stats_page::Figures {
+                stats: b.overview.clone(),
+                music: b.music.clone(),
+                previous: b.previous.clone(),
+                years: bake.years.clone(),
+                label: base_label.clone(),
+                previous_label: base_previous_label,
+                all: base.is_none(),
+                timeline: b.timeline.clone(),
+                grain: b.grain,
+                base_label,
+            },
+        };
+        self.state.stats.figures = Some(Rc::new(figures));
+        self.state.stats.animate = self.proxy.is_some();
+        if self.timing {
+            eprintln!("stats computed in {:.2}ms", started.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+
+    /// A window on the Stats timeline, for a shot.
+    pub fn test_stats_window(&mut self, window: Option<(usize, usize)>) {
+        self.state.stats.window = window;
+        self.refresh_stats(false);
+    }
+
+    /// The window on the timeline moved: the page below it is recomputed for it.
+    fn set_stats_window(&mut self, window: Option<(usize, usize)>) {
+        if self.state.stats.window != window {
+            self.state.stats.window = window;
+            self.refresh_stats(false);
+            self.redraw();
+        }
+    }
+
+    /// The bar of "Over time" under the pointer, held to the chart's ends when the pointer has
+    /// gone past them - a scrub carries on along the edge rather than stopping dead.
+    fn timeline_bar_at(&self, x: f32) -> Option<usize> {
+        let id = crate::stats_page::TIMELINE;
+        let scale = self.window.as_ref().map(|w| w.scale_factor() as f32).unwrap_or(1.0);
+        let geom = self.state.stats.geoms.borrow().get(&id).copied()?;
+        let hit = self.hits.iter().rev().find(|h| h.action == Action::Chart(id))?;
+        let x = x.clamp(hit.rect[0], hit.rect[2] - 1.0);
+        geom.index_at((x - hit.origin[0]) / scale, 0.0)
     }
 
     /// The Stats page's footnotes, wrapped to the width it is about to lay out at.
@@ -3668,7 +3762,7 @@ impl App {
         let width = crate::stats_page::content_width(middle) - 18.0;
         let style = crate::screen::style(crate::stats_page::NOTE_STYLE_SIZE, 400, self.theme.muted_foreground);
         let text = &mut self.ui.text;
-        self.state.stats.notes = crate::stats_page::notes(&figures, self.state.stats.range)
+        self.state.stats.notes = crate::stats_page::notes(&figures)
             .iter()
             .enumerate()
             .map(|(i, p)| crate::overlay::wrap(p, if i == 2 { 380.0 } else { width }, &mut |s| text.width(s, &style)))
@@ -4987,8 +5081,55 @@ impl App {
             }
             Action::StatsRange(index) => {
                 self.state.stats.range = index;
+                self.state.stats.slice = None;
+                self.state.stats.window = None;
                 self.state.stats.hover = None;
                 self.refresh_stats(false);
+            }
+            Action::StatsYear(year) => {
+                let (bounds, _) = crate::stats::year_bounds(year, crate::localtime::now());
+                self.state.stats.slice = Some(bounds);
+                self.state.stats.window = None;
+                self.state.stats.hover = None;
+                self.refresh_stats(false);
+            }
+            Action::StatsZoom => {
+                let range = self.state.stats.figures.as_ref().and_then(|f| self.state.stats.window.and_then(|(a, b)| Some((f.timeline.get(a)?.start, f.timeline.get(b)?.end))));
+                if let Some(range) = range {
+                    self.state.stats.slice = Some(range);
+                    self.state.stats.window = None;
+                    self.state.stats.hover = None;
+                    self.refresh_stats(false);
+                }
+            }
+            Action::StatsClear(window_only) => {
+                if !window_only {
+                    self.state.stats.slice = None;
+                }
+                self.state.stats.window = None;
+                self.state.stats.hover = None;
+                self.refresh_stats(false);
+            }
+            Action::StatsOpen(index) => {
+                let path = self.state.stats.figures.as_ref().and_then(|f| f.stats.projects.get(index)).map(|p| p.path.clone());
+                if let Some(path) = path {
+                    self.show_view(View::Folder);
+                    self.locate(&path);
+                }
+            }
+            // A press on "Over time": inside the window picks it up to carry, anywhere else
+            // starts marking a new one out from that bar.
+            Action::Chart(crate::stats_page::TIMELINE) => {
+                if let Some((crate::stats_page::TIMELINE, at)) = self.state.stats.hover {
+                    use crate::stats_page::{Scrub, StatsState};
+                    let scrub = match self.state.stats.window {
+                        Some((a, b)) if at >= a && at <= b => Scrub::Carry { grab: at, from: (a, b) },
+                        _ => Scrub::Mark { anchor: at },
+                    };
+                    self.state.stats.scrub = Some(scrub);
+                    let n = self.state.stats.figures.as_ref().map_or(0, |f| f.timeline.len());
+                    self.set_stats_window(Some(StatsState::scrubbed(scrub, at, n)));
+                }
             }
             Action::StatsMetric(chart, on) => {
                 if chart == 0 {
@@ -5728,7 +5869,7 @@ impl App {
                 s.show_stats = Some(on);
                 self.state.show_stats = on;
                 if !on {
-                    self.stat_rows = None;
+                    self.stat_bake = None;
                     self.state.stats.figures = None;
                 }
                 on
@@ -6187,6 +6328,13 @@ impl App {
             self.state.stats.hover = chart;
             self.redraw();
         }
+        // A held press on the timeline follows the pointer wherever it goes.
+        if let Some(scrub) = self.state.stats.scrub {
+            if let Some(at) = self.timeline_bar_at(x) {
+                let n = self.state.stats.figures.as_ref().map_or(0, |f| f.timeline.len());
+                self.set_stats_window(Some(crate::stats_page::StatsState::scrubbed(scrub, at, n)));
+            }
+        }
         if hovered != self.hovered || row != self.state.hover_row || star != self.state.hover_star {
             self.state.hot = match hovered {
                 Some(Action::Resize(handle)) => Some(handle),
@@ -6339,10 +6487,25 @@ impl App {
             let (Some(screen), Some(frame)) = (self.screen.as_mut(), self.frame.as_ref()) else { return };
             screen.present(frame, live.then_some(&self.ui.damage[..]));
         }
+        // The Stats page has bars and cells still gliding to their values: another frame.
+        if self.state.view == View::Stats && self.state.stats.animating.get() {
+            self.redraw();
+        }
         if self.timing {
             eprintln!("present: advance {:.2}ms, total {:.2}ms", advanced.as_secs_f64() * 1000.0, started.elapsed().as_secs_f64() * 1000.0);
         }
     }
+}
+
+/// The range the Stats timeline spans and everything about it that a window moving across
+/// it leaves alone.
+struct StatBase {
+    range: Option<(f64, f64)>,
+    overview: crate::stats::Stats,
+    previous: Option<crate::stats::Stats>,
+    music: crate::stats::Music,
+    timeline: Rc<Vec<crate::stats::Bucket>>,
+    grain: crate::stats::Grain,
 }
 
 /// How long the player takes to rise into view or sink out of it.
@@ -7087,6 +7250,9 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
                 self.scrubbing = false;
+                if self.state.stats.scrub.take().is_some() {
+                    self.redraw();
+                }
                 if self.region_drag.take().is_some() {
                     // A click, or a drag of under three pixels, is no region.
                     let min = self.seconds_per_pixel() * 3.0;
