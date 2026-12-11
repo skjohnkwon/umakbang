@@ -22,7 +22,6 @@ use winit::event_loop::EventLoopProxy;
 
 /// How many files a search lists. The count past it is still reported.
 pub const LIMIT: usize = 5000;
-const FOLDER_LIMIT: usize = 500;
 const KINDS: [&str; 3] = ["audio", "midi", "project"];
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -212,21 +211,26 @@ pub fn score(name: &str, rel: &str, terms: &[String]) -> f64 {
     score - (name.chars().count().min(60)) as f64 / 20.0
 }
 
-/// `folderScore`.
-fn folder_score(folder: &FolderRow, terms: &[String]) -> f64 {
-    let name = folder.name.to_lowercase();
-    let mut score = 0.0;
-    for term in terms {
-        match name.find(term.as_str()) {
-            Some(0) => score += 100.0,
-            Some(at) => score += 60.0 - (name[..at].chars().count().min(40)) as f64,
-            None => {}
+/// Whether a tag `hit` accepts is on the file at `path` or on any folder above it. Tags are kept
+/// by absolute path, folders' alongside files', and a file inherits its folders' (as
+/// `isUnderAnyDir` has it): a third of the tags here are on folders, and `tag:samples` finding
+/// nothing inside the folder tagged `samples` read as tag search not working at all.
+fn tagged(tags: &HashMap<String, Vec<String>>, path: &str, mut hit: impl FnMut(&str) -> bool) -> bool {
+    let mut at = path;
+    loop {
+        if tags.get(at).is_some_and(|list| list.iter().any(|t| hit(t))) {
+            return true;
+        }
+        match at.rfind(['\\', '/']) {
+            Some(cut) if cut > 0 => at = &at[..cut],
+            _ => return false,
         }
     }
-    if name.len() == terms.join(" ").len() {
-        score += 40.0;
-    }
-    score - (folder.path.split('/').count().min(10)) as f64
+}
+
+/// Every one of `wanted` (lowercased) is part of a tag the file carries, its own or inherited.
+fn has_tags(tags: &HashMap<String, Vec<String>>, path: &str, wanted: &[String]) -> bool {
+    wanted.iter().all(|w| tagged(tags, path, |t| t.to_lowercase().contains(w.as_str())))
 }
 
 /// Whether a key matches what was typed: either half of its relative pair, a prefix of one, or
@@ -316,14 +320,32 @@ pub(crate) fn open(path: &PathBuf, shared: Arc<RwLock<Shared>>) -> rusqlite::Res
         };
         Ok(key.is_some_and(|k| key_matches(&k, &wanted)))
     })?;
-    let s = shared;
+    let s = shared.clone();
+    // Rows come folder by folder, so what the folders above a file carry is worked out once per
+    // folder and kept: walking every row's ancestors through the map tripled a search's time.
+    let last: std::sync::Mutex<Option<(String, String, Vec<bool>)>> = Default::default();
     conn.create_scalar_function("umk_tags", 2, flags, move |ctx| {
         let path: String = ctx.get(0)?;
         let wanted: String = ctx.get(1)?;
         let Ok(data) = s.read() else { return Ok(false) };
-        let Some(tags) = data.tags.get(&path) else { return Ok(false) };
-        let lowered: Vec<String> = tags.iter().map(|t| t.to_lowercase()).collect();
-        Ok(wanted.split('\n').all(|t| lowered.iter().any(|have| have.contains(t))))
+        let words: Vec<&str> = wanted.split('\n').collect();
+        let contains = |list: Option<&Vec<String>>, w: &str| list.is_some_and(|l| l.iter().any(|t| t.to_lowercase().contains(w)));
+        let own = data.tags.get(&path);
+        let dir = path.rfind(['\\', '/']).map_or("", |cut| &path[..cut]);
+        let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+        if !last.as_ref().is_some_and(|(w, d, _)| *w == wanted && d == dir) {
+            let above = words.iter().map(|w| !dir.is_empty() && tagged(&data.tags, dir, |t| t.to_lowercase().contains(w))).collect();
+            *last = Some((wanted.clone(), dir.to_string(), above));
+        }
+        let above = &last.as_ref().expect("just set").2;
+        Ok(words.iter().zip(above).all(|(w, up)| *up || contains(own, w)))
+    })?;
+    // Whether any tag anywhere contains the word: a word no tag has costs no tag lookup per row.
+    let s = shared;
+    conn.create_scalar_function("umk_any_tag", 1, flags, move |ctx| {
+        let word: String = ctx.get(0)?;
+        let Ok(data) = s.read() else { return Ok(false) };
+        Ok(data.tags.values().flatten().any(|t| t.to_lowercase().contains(word.as_str())))
     })?;
     Ok(conn)
 }
@@ -368,9 +390,19 @@ pub fn run(conn: &Connection, request: &Request) -> Results {
         let to = arg(V::Text(format!("{}0", request.dir)), &mut args);
         clauses.push(format!("(f.path = {own} OR (f.path >= {from} AND f.path < {to}))"));
     }
+    // A word finds a file by its path or by its tags: typing `monte` finds what is tagged monte.
     for term in &q.terms {
         let p = arg(V::Text(format!("%{}%", like_escape(term))), &mut args);
-        clauses.push(format!("(f.path || '/' || t.name) LIKE {p} ESCAPE '\\'"));
+        let by_path = format!("(f.path || '/' || t.name) LIKE {p} ESCAPE '\\'");
+        let in_tags = conn.query_row("SELECT umk_any_tag(?1)", [term], |row| row.get::<_, bool>(0)).unwrap_or(false);
+        if in_tags {
+            let w = arg(V::Text(term.clone()), &mut args);
+            // CASE rather than OR: SQLite is free to run both halves of an OR, and asking the
+            // tags about rows the path already found doubled the search's time.
+            clauses.push(format!("(CASE WHEN {by_path} THEN 1 ELSE umk_tags(t.path, {w}) END)"));
+        } else {
+            clauses.push(by_path);
+        }
     }
     if !q.kinds.is_empty() {
         let list: Vec<String> = q.kinds.iter().map(|k| arg(V::Text(k.clone()), &mut args)).collect();
@@ -462,30 +494,9 @@ pub fn run(conn: &Connection, request: &Request) -> Results {
         files.len()
     };
 
-    // Folders match too, by name, so searching finds the drum kit as well as what is in it -
-    // only on a text search, since `bpm>120` is a question about files.
-    let mut folders = Vec::new();
-    if ranked {
-        let mut fargs: Vec<V> = Vec::new();
-        let mut fclauses = Vec::new();
-        if !request.dir.is_empty() {
-            fargs.push(V::Text(format!("{}/", request.dir)));
-            fargs.push(V::Text(format!("{}0", request.dir)));
-            fclauses.push("f.path >= ?1 AND f.path < ?2".to_string());
-        }
-        for term in &q.terms {
-            fargs.push(V::Text(format!("%{}%", like_escape(term))));
-            fclauses.push(format!("f.name LIKE ?{} ESCAPE '\\'", fargs.len()));
-        }
-        let sql = format!("SELECT {} FROM folders f WHERE {} LIMIT 20000", crate::library::FOLDER_COLUMNS, fclauses.join(" AND "));
-        folders = conn
-            .prepare(&sql)
-            .and_then(|mut statement| statement.query_map(params_from_iter(fargs.iter()), crate::library::folder_row).map(|rows| rows.filter_map(Result::ok).collect()))
-            .unwrap_or_default();
-        folders.sort_by(|a, b| folder_score(b, &q.terms).partial_cmp(&folder_score(a, &q.terms)).unwrap_or(std::cmp::Ordering::Equal));
-        folders.truncate(FOLDER_LIMIT);
-    }
-    Results { generation: request.generation, folders, files, total, ranked, ratings: HashMap::new(), tags: HashMap::new() }
+    // A search lists files and nothing else. Folders whose names matched used to head the list,
+    // and a word as common as a producer's name filled the first screen with folders.
+    Results { generation: request.generation, folders: Vec::new(), files, total, ranked, ratings: HashMap::new(), tags: HashMap::new() }
 }
 
 /// `matchesQuery` over a row already in hand - for the lists that are not a folder of the
@@ -509,12 +520,8 @@ pub fn matches(file: &FileRow, q: &Query, shared: &Shared) -> bool {
             return false;
         }
     }
-    if !q.tags.is_empty() {
-        let Some(tags) = shared.tags.get(&file.path) else { return false };
-        let lowered: Vec<String> = tags.iter().map(|t| t.to_lowercase()).collect();
-        if !q.tags.iter().all(|t| lowered.iter().any(|have| have.contains(t.as_str()))) {
-            return false;
-        }
+    if !q.tags.is_empty() && !has_tags(&shared.tags, &file.path, &q.tags) {
+        return false;
     }
     let bpm = file.bpm.or_else(|| shared.bpm.get(&file.path).copied());
     if let Some(exact) = q.bpm_exact {
@@ -529,7 +536,7 @@ pub fn matches(file: &FileRow, q: &Query, shared: &Shared) -> bool {
         return false;
     }
     let rel = if file.dir.is_empty() { file.name.to_lowercase() } else { format!("{}/{}", file.dir, file.name).to_lowercase() };
-    q.terms.iter().all(|term| rel.contains(term.as_str()))
+    q.terms.iter().all(|term| rel.contains(term.as_str()) || has_tags(&shared.tags, &file.path, std::slice::from_ref(term)))
 }
 
 #[cfg(test)]
@@ -550,6 +557,44 @@ mod tests {
         let q = parse("stars:3-5 bpm:140 rating>2");
         assert_eq!((q.min_stars, q.max_stars, q.bpm_exact), (Some(3.0), Some(5.0), Some(140.0)));
         assert!(parse("   ").is_empty());
+    }
+
+    #[test]
+    fn tags_reach_files_through_their_folders_and_plain_words() {
+        let mut shared = Shared::default();
+        shared.tags.insert(r"Z:\SAUCE\Kits".into(), vec!["Samples".into()]);
+        shared.tags.insert(r"Z:\SAUCE\beat.mp3".into(), vec!["monte".into()]);
+        let tags = &shared.tags;
+        assert!(has_tags(tags, r"Z:\SAUCE\Kits\Drums\kick.wav", &["samples".into()]));
+        assert!(has_tags(tags, r"Z:\SAUCE\beat.mp3", &["mon".into()]));
+        assert!(!has_tags(tags, r"Z:\SAUCE\beat.mp3", &["monte".into(), "samples".into()]));
+        assert!(!has_tags(tags, r"Z:\SAUCE\Kitsch\a.wav", &["samples".into()]));
+        let file = |path: &str, dir: &str, name: &str| FileRow { path: path.into(), dir: dir.into(), name: name.into(), ..Default::default() };
+        let beat = file(r"Z:\SAUCE\beat.mp3", "SAUCE", "beat.mp3");
+        assert!(matches(&beat, &parse("monte"), &shared));
+        assert!(matches(&beat, &parse("tag:monte"), &shared));
+        assert!(!matches(&beat, &parse("samples"), &shared));
+    }
+
+    /// Against a copy of a real library: `UMAKBANG_SEARCH_DB` (library.db) and
+    /// `UMAKBANG_SEARCH_DATA` (umakbang-data.json). Prints counts and timings.
+    #[test]
+    #[ignore]
+    fn real_library_tag_search() {
+        let (Ok(db), Ok(data)) = (std::env::var("UMAKBANG_SEARCH_DB"), std::env::var("UMAKBANG_SEARCH_DATA")) else { return };
+        let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(data).unwrap()).unwrap();
+        let mut shared = Shared::default();
+        for (k, v) in doc["tags"].as_object().unwrap() {
+            shared.tags.insert(k.clone(), v.as_array().unwrap().iter().filter_map(|t| t.as_str().map(str::to_string)).collect());
+        }
+        let conn = open(&PathBuf::from(db), Arc::new(RwLock::new(shared))).unwrap();
+        for raw in ["tag:samples", "tag:monte", "monte", "song", "kick", "tag:song tag:old", "zzqx"] {
+            let started = std::time::Instant::now();
+            let request = Request { generation: 0, raw: raw.into(), dir: String::new(), recursive: false, sort: crate::columns::Sort { key: "name".into(), dir: "asc".into() } };
+            let found = run(&conn, &request);
+            println!("{raw:>18}: {:>6} files, {} folders, {:?}", found.total, found.folders.len(), started.elapsed());
+            assert!(found.folders.is_empty());
+        }
     }
 
     #[test]

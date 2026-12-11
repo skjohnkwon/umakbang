@@ -33,6 +33,8 @@ pub struct FileMeta {
     pub key_position: Option<f32>,
     pub key_unsure: bool,
     pub note: String,
+    /// The project carries the FL Studio bitmap exploit.
+    pub threat: bool,
 }
 
 /// What a row of the open folder is.
@@ -271,7 +273,10 @@ fn file_cell(s: &State, t: &Theme, wave: &[Rgba], id: ColumnId, row: usize, at: 
     let base = if file.playable { t.foreground } else { muted };
     match id {
         ColumnId::Name => {
-            let lead = if current {
+            // A project that would run code in an unpatched FL Studio says so before anything else.
+            let lead = if meta.threat {
+                icon("alert-triangle", 14.0, t.destructive)
+            } else if current {
                 let playing = s.now.as_ref().is_some_and(|n| n.playing);
                 icon("audio-lines", 14.0, t.primary).opacity(if playing { s.pulse } else { 1.0 }).live()
             } else {
@@ -288,7 +293,7 @@ fn file_cell(s: &State, t: &Theme, wave: &[Rgba], id: ColumnId, row: usize, at: 
                 .pr(8.0)
                 .min_w(0.0)
                 .child(lead.shrink0_el())
-                .child(text(file.name.clone(), style(12.5, if current { 500 } else { 400 }, if current { t.foreground } else { base })).min_w(0.0));
+                .child(text(file.name.clone(), style(12.5, if current || meta.threat { 500 } else { 400 }, if meta.threat { t.destructive } else if current { t.foreground } else { base })).min_w(0.0));
             if let Some(strip) = chips(t, s.file_tags.get(&file.path)) {
                 cell = cell.child(strip);
             }
@@ -440,5 +445,6 @@ pub fn meta_for(file: &crate::library::FileRow, data: &crate::userdata::UserData
         key: raw_key.map(|k| if detected { keys::relative_pair(&k) } else { k }),
         key_unsure: detected && data.detected_key_fit.get(&file.path).is_some_and(|&fit| fit < 0.55),
         note: data.notes.get(&file.path).cloned().unwrap_or_default(),
+        threat: data.flp_threats.contains_key(&file.path),
     }
 }

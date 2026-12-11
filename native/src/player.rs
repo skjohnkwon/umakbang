@@ -9,6 +9,7 @@
 use rodio::source::SeekError;
 use rodio::{ChannelCount, DeviceSinkBuilder, MixerDeviceSink, Player as RodioPlayer, Sample, SampleRate, Source};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -444,17 +445,44 @@ impl Source for Prefetch {
 /// and rodio's fallbacks ask the other devices for the same. The 50ms is kept where the device
 /// takes it and cut to its largest buffer where it does not; failing that, the device's own
 /// default. A device that names no range (Windows' shared mode) is asked as rodio asks.
-fn open(device: rodio::cpal::Device) -> Result<MixerDeviceSink, rodio::DeviceSinkError> {
+///
+/// `lost` is set from the audio thread when the stream stops being one this device will play:
+/// see `on_stream_error`.
+fn open(device: rodio::cpal::Device, lost: &Arc<AtomicBool>) -> Result<MixerDeviceSink, rodio::DeviceSinkError> {
     use rodio::cpal::traits::DeviceTrait;
     use rodio::cpal::{BufferSize, SupportedBufferSize};
     let config = device.default_output_config().ok();
-    let builder = DeviceSinkBuilder::from_device(device.clone())?;
+    let builder = DeviceSinkBuilder::from_device(device.clone())?.with_error_callback(on_stream_error(lost));
     let fitted = match config.as_ref().map(|c| (c.buffer_size().clone(), c.sample_rate())) {
         Some((SupportedBufferSize::Range { min, max }, rate)) if min <= max => builder.with_buffer_size(BufferSize::Fixed(aim_frames(rate).clamp(min, max))),
         _ => builder,
     };
-    fitted.open_stream().or_else(|first| DeviceSinkBuilder::from_device(device)?.with_buffer_size(BufferSize::Default).open_stream().map_err(|_| first))
+    fitted.open_stream().or_else(|first| {
+        DeviceSinkBuilder::from_device(device)?.with_buffer_size(BufferSize::Default).with_error_callback(on_stream_error(lost)).open_stream().map_err(|_| first)
+    })
 }
+
+/// What the audio thread says when the output goes wrong. A device reset, unplugged or disabled
+/// ends the stream (WASAPI's `AUDCLNT_E_DEVICE_INVALIDATED`), and a stream on the system default
+/// is told when the default moves elsewhere, since WASAPI never moves it along. Either way the
+/// stream will never ask for another sample, and rodio's `clear` and `try_seek` wait for it to:
+/// that wait was the window hanging until Windows closed it, on the first play after a reset.
+/// So it is noted, and the app opens the output again. A glitch (`Xrun`), a refused real-time
+/// priority or a route the backend followed by itself (`DeviceChanged`) leave a stream playing.
+fn on_stream_error(lost: &Arc<AtomicBool>) -> impl FnMut(rodio::cpal::Error) + Send + Clone + 'static {
+    let lost = lost.clone();
+    move |error: rodio::cpal::Error| {
+        use rodio::cpal::ErrorKind;
+        if !matches!(error.kind(), ErrorKind::Xrun | ErrorKind::RealtimeDenied | ErrorKind::DeviceChanged) {
+            lost.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The longest a seek waits for the audio thread to take it. A playing stream takes one within
+/// a buffer (tens of milliseconds, a little more over Bluetooth); one that has not in half a
+/// second is not going to.
+const SEEK_WAIT: Duration = Duration::from_millis(500);
 
 /// rodio's aim: 50ms of audio, rounded to the nearest power of two.
 fn aim_frames(rate: u32) -> u32 {
@@ -465,12 +493,21 @@ fn aim_frames(rate: u32) -> u32 {
 }
 
 pub struct Player {
-    // The output device; playback stops if it is dropped.
-    _sink: MixerDeviceSink,
-    player: RodioPlayer,
+    // The output device; playback stops if it is dropped. None only in tests, where `mixer` is
+    // one no device pulls - which is what a dead device's mixer is.
+    _sink: Option<MixerDeviceSink>,
+    mixer: rodio::mixer::Mixer,
+    /// Shared with the seek thread, which may be left waiting on a stream that died.
+    player: Arc<RodioPlayer>,
     pub ring: Arc<Mutex<Ring>>,
     /// The decoder's own idea of the length, when the container states one.
     pub duration: Option<f64>,
+    /// The device went away, or the system default moved: this output plays nothing more and
+    /// has to be opened again (`lost`).
+    lost: Arc<AtomicBool>,
+    /// Carried onto the fresh rodio player each track gets.
+    volume: f32,
+    speed: f32,
 }
 
 impl Player {
@@ -480,21 +517,43 @@ impl Player {
         rodio::cpal::default_host().output_devices().map(|devices| devices.map(|d| d.to_string()).collect()).unwrap_or_default()
     }
 
-    /// Through the named device, or the system default when it is not given or not there.
+    /// Through the named device, or the system default when it is not given or not there. On
+    /// the default it is whichever device is the default now, and `lost` once that changes.
     pub fn new(device: Option<&str>) -> Result<Player, Box<dyn std::error::Error>> {
         use rodio::cpal::traits::HostTrait;
+        let lost = Arc::new(AtomicBool::new(false));
         let host = rodio::cpal::default_host();
         let chosen = device.filter(|name| !name.is_empty()).and_then(|name| host.output_devices().ok()?.find(|d| d.to_string() == name));
-        let opened = match chosen {
-            Some(device) => open(device),
-            None => host.default_output_device().map_or_else(DeviceSinkBuilder::open_default_sink, open),
+        let opened = match chosen.or_else(|| host.default_output_device()) {
+            Some(device) => open(device, &lost),
+            None => Err(rodio::DeviceSinkError::NoDevice),
         };
         // Whatever rodio finds when the device asked for will not open.
-        let mut sink = opened.or_else(|_| DeviceSinkBuilder::open_default_sink())?;
+        let mut sink = opened.or_else(|_| DeviceSinkBuilder::from_default_device()?.with_error_callback(on_stream_error(&lost)).open_sink_or_fallback())?;
         // rodio prints a line to stderr when the sink is dropped; there is no console to read it.
         sink.log_on_drop(false);
-        let player = RodioPlayer::connect_new(sink.mixer());
-        Ok(Player { _sink: sink, player, ring: Arc::new(Mutex::new(Ring::new())), duration: None })
+        let mixer = sink.mixer().clone();
+        Ok(Player::through(Some(sink), mixer, lost))
+    }
+
+    fn through(sink: Option<MixerDeviceSink>, mixer: rodio::mixer::Mixer, lost: Arc<AtomicBool>) -> Player {
+        let player = Arc::new(RodioPlayer::connect_new(&mixer));
+        Player { _sink: sink, mixer, player, ring: Arc::new(Mutex::new(Ring::new())), duration: None, lost, volume: 1.0, speed: 1.0 }
+    }
+
+    /// A player whose output nothing ever asks for samples: a device that has gone away, as far
+    /// as rodio can tell. The mixer's end is handed back, to be held and never read.
+    #[cfg(test)]
+    fn unheard() -> (Player, rodio::mixer::MixerSource) {
+        use std::num::NonZero;
+        let (mixer, source) = rodio::mixer::mixer(NonZero::new(2).unwrap(), NonZero::new(44100).unwrap());
+        (Player::through(None, mixer, Arc::new(AtomicBool::new(false))), source)
+    }
+
+    /// The output stopped being one anything can be heard through. Opening a new `Player` is
+    /// the cure; this one only answers without waiting from here on.
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::SeqCst)
     }
 
     pub fn play(&mut self, path: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -511,9 +570,15 @@ impl Player {
         let channels = source.channels().get() as usize;
         let source = Prefetch::new(source);
         let tap = Tap { inner: source, ring: self.ring.clone(), channels, lane: 0, frame: [0.0; 2], batch: Vec::with_capacity(4096) };
-        self.player.clear();
-        self.player.append(tap);
-        self.player.play();
+        // A fresh rodio player per track rather than `clear` on the last one: `clear` waits for
+        // the audio thread to let go of what was playing, and a stream whose device has gone
+        // never will. Dropping the old one only flags its sound to stop.
+        let player = RodioPlayer::connect_new(&self.mixer);
+        player.set_volume(self.volume);
+        player.set_speed(self.speed);
+        player.append(tap);
+        player.play();
+        self.player = Arc::new(player);
         Ok(())
     }
 
@@ -539,7 +604,8 @@ impl Player {
     }
 
     /// Output level. The tap sits before it, so the visualizers read the same at any volume.
-    pub fn set_volume(&self, volume: f32) {
+    pub fn set_volume(&mut self, volume: f32) {
+        self.volume = volume;
         self.player.set_volume(volume);
     }
 
@@ -549,12 +615,29 @@ impl Player {
 
     /// Varispeed: one rate for tempo and pitch together, as tape - which is what playing the
     /// samples faster is.
-    pub fn set_speed(&self, rate: f32) {
+    pub fn set_speed(&mut self, rate: f32) {
+        self.speed = rate;
         self.player.set_speed(rate);
     }
 
+    /// rodio's `try_seek` waits for the audio thread to carry the seek out, which a dead stream
+    /// never does, so it waits on a thread of its own and is given up on after `SEEK_WAIT`, the
+    /// output marked lost. The thread is let go when the stream is dropped, which closes the
+    /// channel it waits on.
     pub fn seek(&self, seconds: f64) {
-        let _ = self.player.try_seek(Duration::from_secs_f64(seconds.max(0.0)));
+        if self.lost() {
+            return;
+        }
+        let player = self.player.clone();
+        let (done, wait) = channel();
+        let to = Duration::from_secs_f64(seconds.max(0.0));
+        std::thread::spawn(move || {
+            let _ = player.try_seek(to);
+            let _ = done.send(());
+        });
+        if wait.recv_timeout(SEEK_WAIT).is_err() {
+            self.lost.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -681,6 +764,10 @@ mod tests {
     #[test]
     fn prefetch_passes_the_track_through_whole() {
         let mut source = Prefetch::new(Signal { frames: 5000, at: 0, stall_at: None, ramp: false });
+        // The whole track fits in what is decoded ahead; reading before the decoding thread has
+        // run is the starved case, which pads with silence and is tested on its own below. Under
+        // a full parallel test run that thread can start late, and this failed in 1 run of 6.
+        std::thread::sleep(Duration::from_millis(250));
         let mut out = Vec::new();
         while let Some(sample) = source.next() {
             out.push(sample);
@@ -711,6 +798,58 @@ mod tests {
         let (_, after) = pull(&mut source, 400_000_000, &mut previous);
         // The ramp is at ~0.23 when the seek lands at 0.8: a jump of 0.57 if not faded.
         assert!(before < 0.01 && after < 0.01, "{before} {after}");
+    }
+
+    /// Two seconds of a 440Hz tone as 16-bit stereo WAV, somewhere temporary.
+    fn tone(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("umakbang-{name}-{}.wav", std::process::id()));
+        let frames = 88200u32;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + frames * 4).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&44100u32.to_le_bytes());
+        bytes.extend_from_slice(&(44100u32 * 4).to_le_bytes());
+        bytes.extend_from_slice(&4u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&(frames * 4).to_le_bytes());
+        for i in 0..frames {
+            let v = ((i as f32 * 440.0 * std::f32::consts::TAU / 44100.0).sin() * 8000.0) as i16;
+            bytes.extend_from_slice(&v.to_le_bytes());
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// A device reset under a paused track, then play: the window hung until Windows closed it,
+    /// because starting a track `clear`ed the last one and that waited for an audio thread that
+    /// had stopped. Neither a new track nor a seek may wait on it now, and the seek is what
+    /// notices the output has gone.
+    #[test]
+    fn a_dead_output_never_holds_the_window() {
+        let path = tone("dead-output");
+        let file = path.to_string_lossy().into_owned();
+        let (mut player, _never_read) = Player::unheard();
+        player.play(&file).expect("play");
+        player.pause();
+        let started = Instant::now();
+        player.play(&file).expect("play again");
+        assert!(started.elapsed() < Duration::from_millis(200), "a new track waited {:?}", started.elapsed());
+        assert!(!player.lost());
+        let started = Instant::now();
+        player.seek(1.0);
+        let waited = started.elapsed();
+        assert!(waited >= SEEK_WAIT && waited < SEEK_WAIT + Duration::from_millis(300), "a seek waited {waited:?}");
+        assert!(player.lost(), "the seek that went unanswered marks the output lost");
+        let started = Instant::now();
+        player.seek(0.5);
+        assert!(started.elapsed() < Duration::from_millis(50), "a lost output still waited");
+        let _ = std::fs::remove_file(path);
     }
 
     fn write(ring: &mut Ring, frames: u64, now: Instant) {

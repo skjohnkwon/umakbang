@@ -54,6 +54,7 @@ mod tailscale;
 #[cfg_attr(target_os = "macos", path = "mac/tray.rs")]
 mod tray;
 mod fl_plugins;
+mod flp_guard;
 mod remote;
 mod remote_cache;
 mod devices;

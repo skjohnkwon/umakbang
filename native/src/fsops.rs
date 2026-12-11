@@ -241,4 +241,24 @@ mod tests {
         assert!(renamed.error.is_none(), "a change of case is a rename");
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// The playing file is held open by the player's reader the whole time it plays; moving it
+    /// must still work, as it does in Explorer.
+    #[test]
+    fn moves_the_file_that_is_playing() {
+        let root = std::env::temp_dir().join(format!("umakbang-fsops-open-{}", std::process::id()));
+        let (src, dst) = (root.join("src"), root.join("dst"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let (a, b) = (src.join("a.mp3"), src.join("b.wav"));
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let held = crate::remote::open(&a.to_string_lossy()).unwrap();
+        let moved = transfer(&[a.clone(), b.clone()], &dst, Mode::Move);
+        drop(held);
+        assert!(moved.error.is_none(), "{:?}", moved.error);
+        assert!(dst.join("a.mp3").exists() && !a.exists());
+        assert!(dst.join("b.wav").exists() && !b.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

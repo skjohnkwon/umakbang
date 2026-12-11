@@ -26,7 +26,7 @@ pub struct FolderRow {
 /// breadcrumbs. SQLite row ids start at 1, so it can never name a real one.
 pub const LIBRARY: i64 = 0;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct FileRow {
     pub path: String,
     pub name: String,
@@ -66,7 +66,11 @@ pub const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS folders (
        name TEXT NOT NULL, ext TEXT NOT NULL, kind TEXT NOT NULL, size INTEGER NOT NULL,
        mtime REAL NOT NULL, duration REAL, bpm REAL, musical_key TEXT, sample_rate INTEGER,
        playable INTEGER NOT NULL);
-     CREATE INDEX IF NOT EXISTS tracks_folder ON tracks(folder, mtime);";
+     CREATE INDEX IF NOT EXISTS tracks_folder ON tracks(folder, mtime);
+     -- `files_matching`, which looks for where a rated or tagged file went once per path left
+     -- behind. Without it each lookup read all 326k rows (90ms), and the 218 left behind on
+     -- the real library froze the window for 20s after every launch; with it, 0.02ms.
+     CREATE INDEX IF NOT EXISTS tracks_name ON tracks(name COLLATE NOCASE, size);";
 
 pub fn migrate(db: &Connection) {
     let has = |table: &str, column: &str| -> bool {
@@ -360,6 +364,12 @@ impl Library {
             })
         });
         rows.map(|r| r.flatten().collect()).unwrap_or_default()
+    }
+
+    /// Every FL Studio project and preset, for Reprocess all to check for the bitmap exploit.
+    pub fn project_paths(&self) -> Vec<String> {
+        let Ok(mut statement) = self.db.prepare("SELECT path FROM tracks WHERE lower(ext) IN ('flp', 'fst')") else { return Vec::new() };
+        statement.query_map([], |row| row.get(0)).map(|r| r.flatten().collect()).unwrap_or_default()
     }
 
     pub fn rated_share(&self, rated: &[String], excluded: &[String]) -> f64 {

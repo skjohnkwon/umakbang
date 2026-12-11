@@ -152,6 +152,14 @@ impl App {
         }
     }
 
+    /// The toolbar's New folder: the menu's, in the folder on screen. The button was drawn
+    /// with nothing listening for it, so a click fell through to the catch-all and did nothing.
+    pub(super) fn press_new_folder(&mut self) {
+        if let Some(dir) = self.destination() {
+            self.run(Cmd::NewFolder(dir));
+        }
+    }
+
     /// The selected rows, resolved to the disk.
     pub(super) fn target(&self) -> Target {
         let mut t = Target { paths: Vec::new(), dirs: Vec::new(), only: None, files: 0, playable: 0 };
@@ -1063,6 +1071,7 @@ impl App {
         follow!(self.data.detected_bpm, "detectedBpm");
         follow!(self.data.detected_key, "detectedKey");
         follow!(self.data.detected_key_fit, "detectedKeyFit");
+        follow!(self.data.flp_threats, "flpThreats");
         // The record of which file each describes follows as well, read again at both ends.
         for (old, new) in annotated {
             self.note_annotated(&old);

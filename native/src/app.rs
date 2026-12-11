@@ -1315,6 +1315,11 @@ impl App {
         let mut queued = Vec::new();
         for path in paths {
             let Some((_, file)) = self.library.file_at(&path) else { continue };
+            if crate::flp_guard::applies(&path) {
+                self.analysed.remove(&path);
+                queued.push((path, false));
+                continue;
+            }
             if !file.playable {
                 continue;
             }
@@ -1495,8 +1500,15 @@ impl App {
 
     /// Closed into the tray: the sound stops, as it does when the Electron window goes.
     fn hide_window(&mut self) {
-        if let Some(player) = &self.player {
+        // Paused as play/pause pauses, track state and all. Pausing only the player left the
+        // track marked playing, so anything that reopens a playing track's output (a device
+        // gone from under it) started it again with the window shut.
+        if let (Some(player), Some(now)) = (self.player.as_ref(), self.state.now.as_mut()) {
             player.pause();
+            if now.playing {
+                now.playing = false;
+                self.stopped();
+            }
         }
         self.close_overlays();
         if let Some(window) = &self.window {
@@ -2579,23 +2591,58 @@ impl App {
     pub(crate) fn set_output(&mut self, name: String) {
         self.data.settings.native_output_device = Some(name.clone());
         self.write_setting("nativeOutputDevice", serde_json::Value::from(name));
-        let resume = self.player.as_ref().map(|p| (p.position(), p.is_paused()));
-        let file = self.queue.get(self.queue_index).cloned();
+        if self.player.is_some() {
+            self.reopen_output(None);
+        }
+        self.refresh_settings_values();
+    }
+
+    /// The output opened again from nothing, with the track carrying on where it was (or at
+    /// `at`), paused or not. For a device chosen in Settings, and for one that went away under a
+    /// track: reset, unplugged or disabled, or the system default moved somewhere else. The
+    /// track is restarted on the new output rather than moved, since nothing that was handed to
+    /// the old one will ever be asked for again.
+    fn reopen_output(&mut self, at: Option<f64>) {
         self.player = None;
-        if let (Some((at, paused)), Some(file)) = (resume, file) {
-            if let Ok(mut player) = Player::new(self.output_name().as_deref()) {
+        let Some(now) = self.state.now.as_ref() else { return };
+        let (file, at, playing) = (now.file.clone(), at.unwrap_or(now.time), now.playing);
+        match Player::new(self.output_name().as_deref()) {
+            Ok(mut player) => {
                 if player.play(&file.path).is_ok() {
                     player.set_speed(rate_for(file.bpm, self.state.transport.varispeed) as f32);
-                    player.seek(at);
-                    if paused {
-                        player.pause();
+                    // Paused across the seek, so the top of the track is not heard first.
+                    player.pause();
+                    if at > 0.0 {
+                        player.seek(at);
+                    }
+                    if playing {
+                        player.toggle();
                     }
                 }
                 self.player = Some(player);
                 self.apply_level();
             }
+            Err(e) => {
+                if let Some(now) = self.state.now.as_mut() {
+                    now.playing = false;
+                }
+                self.notify(format!("The audio output could not be opened: {e}"));
+            }
         }
-        self.refresh_settings_values();
+    }
+
+    /// The output has stopped playing anything: see `Player::lost`.
+    fn output_lost(&self) -> bool {
+        self.player.as_ref().is_some_and(|p| p.lost())
+    }
+
+    /// A seek that finds the output gone opens it again at the place asked for.
+    fn seek(&mut self, at: f64) {
+        let Some(player) = self.player.as_ref() else { return };
+        player.seek(at);
+        if player.lost() {
+            self.reopen_output(Some(at));
+        }
     }
 
     /* ------------------------------------------------------------ shortcuts */
@@ -3347,6 +3394,8 @@ impl App {
             "reprocess-all" => {
                 // `reprocessCached`: everything analysed, never what a tag or a name declared.
                 let mut paths: Vec<String> = self.data.detected_bpm.keys().chain(self.data.detected_key.keys()).cloned().collect();
+                // And every project, checked again for the bitmap exploit.
+                paths.extend(self.library.project_paths());
                 paths.sort();
                 paths.dedup();
                 self.reprocess_in(paths, true);
@@ -3672,7 +3721,14 @@ impl App {
             let (Some(file), Some(meta)) = (self.state.files.get(at), self.state.file_meta.get(at)) else { continue };
             // Another machine's file is analysed by that machine, whose findings come with the
             // listing: here it would mean downloading the whole file to guess at it.
-            if !file.playable || self.analysed.contains(&file.path) || file.size > 300 * 1024 * 1024 || crate::remote::is_remote(&file.path) {
+            let guard = crate::flp_guard::applies(&file.path);
+            if (!file.playable && !guard) || self.analysed.contains(&file.path) || file.size > 300 * 1024 * 1024 || crate::remote::is_remote(&file.path) {
+                continue;
+            }
+            // Checked whatever the analysis scope says: the scope is about which audio is worth
+            // the time, this is about what is safe to open.
+            if guard {
+                wanted.push((file.path.clone(), false));
                 continue;
             }
             let needs_bpm = meta.bpm.is_none();
@@ -3704,6 +3760,10 @@ impl App {
     /// `applyAnalysis`: a tempo or key worked out from the audio goes where the file has none,
     /// into the document, and onto the row.
     fn apply_analysis(&mut self, result: crate::analysis::Result) {
+        if crate::flp_guard::applies(&result.path) {
+            self.apply_threat(&result.path, result.threat);
+            return;
+        }
         let row = self.state.files.iter().position(|f| f.path == result.path);
         let file = row.and_then(|at| self.state.files.get(at)).cloned().or_else(|| self.library.file_at(&result.path).map(|(_, f)| f));
         let Some(file) = file else { return };
@@ -3743,6 +3803,33 @@ impl App {
         if let Some(at) = row {
             if let Some(meta) = self.state.file_meta.get_mut(at) {
                 *meta = table::meta_for(&file, &self.data);
+            }
+        }
+    }
+
+    /// What `flp_guard` made of a project: kept, so the row stays marked between launches, and
+    /// dropped again once the file reads clean (saved over, or replaced).
+    fn apply_threat(&mut self, path: &str, threat: Option<String>) {
+        if self.data.flp_threats.get(path) == threat.as_ref() {
+            return;
+        }
+        match &threat {
+            Some(detail) => {
+                self.data.flp_threats.insert(path.to_string(), detail.clone());
+                let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.notify(format!("Don't open {name} in FL Studio older than 2026.2: it is built to exploit the bitmap parser. {detail}"));
+            }
+            None => {
+                self.data.flp_threats.remove(path);
+            }
+        }
+        if let Some(doc) = self.doc.as_mut() {
+            doc.set("flpThreats", path, threat.map(serde_json::Value::from));
+        }
+        if let Some(at) = self.state.files.iter().position(|f| f.path == path) {
+            let meta = table::meta_for(&self.state.files[at], &self.data);
+            if let Some(slot) = self.state.file_meta.get_mut(at) {
+                *slot = meta;
             }
         }
     }
@@ -4035,6 +4122,10 @@ impl App {
         let eased = cubic_bezier(0.4, 0.0, 0.6, 1.0, half);
         let pulse = if t < 0.5 { 1.0 - 0.5 * eased } else { 0.5 + 0.5 * eased };
         self.state.pulse = (pulse * 64.0).round() / 64.0;
+        // The device went from under a playing track: it plays on through whatever is there now.
+        if self.playing() && self.output_lost() {
+            self.reopen_output(None);
+        }
         let (Some(player), Some(now)) = (self.player.as_ref(), self.state.now.as_mut()) else { return };
         now.time = player.position();
         now.duration = player.duration.or(now.file.duration).unwrap_or(0.0);
@@ -4178,6 +4269,7 @@ impl App {
             Action::RestartApp => self.restart(event_loop),
             Action::Crumb(id) => self.open(id, true),
             Action::Up => self.up(),
+            Action::NewFolder => self.press_new_folder(),
             Action::TreeRow(index) => {
                 if let Some(node) = self.state.tree.get(index).cloned() {
                     // Clicking a folder browses it and works the disclosure as the chevron
@@ -5066,6 +5158,10 @@ impl App {
 
     fn start(&mut self, at: usize) {
         let Some(file) = self.queue.get(at).cloned() else { return };
+        // An output that went away is opened again rather than played into.
+        if self.output_lost() {
+            self.player = None;
+        }
         if self.player.is_none() {
             match Player::new(self.output_name().as_deref()) {
                 Ok(player) => {
@@ -5128,6 +5224,12 @@ impl App {
     }
 
     fn toggle(&mut self) {
+        // Paused, then the device reset or unplugged: play opens the output again first. Also
+        // after a reopen that found no device at all, which left no player behind - but not
+        // while a closed player sinks away, which has let its output go on purpose.
+        if self.state.now.is_some() && (self.output_lost() || (self.player.is_none() && !self.player_closing)) {
+            self.reopen_output(None);
+        }
         let (Some(player), Some(now)) = (self.player.as_ref(), self.state.now.as_mut()) else { return };
         // A track that ran out starts again from the top.
         if player.finished() {
@@ -5164,7 +5266,7 @@ impl App {
     fn previous(&mut self) {
         let Some(player) = self.player.as_ref() else { return };
         if player.position() > 3.0 || self.queue_index == 0 {
-            player.seek(0.0);
+            self.seek(0.0);
         } else {
             self.start(self.queue_index - 1);
         }
@@ -5172,12 +5274,12 @@ impl App {
 
     fn seek_to_cursor(&mut self) {
         let Some(hit) = self.hits.iter().find(|h| h.action == Action::Seek) else { return };
-        let (Some(player), Some(now)) = (self.player.as_ref(), self.state.now.as_ref()) else { return };
+        let (Some(_), Some(now)) = (self.player.as_ref(), self.state.now.as_ref()) else { return };
         if now.duration <= 0.0 {
             return;
         }
         let ratio = ((self.cursor.x as f32 - hit.rect[0]) / (hit.rect[2] - hit.rect[0])).clamp(0.0, 1.0);
-        player.seek(ratio as f64 * now.duration);
+        self.seek(ratio as f64 * now.duration);
     }
 
     fn scale(&self) -> f64 {
@@ -5406,14 +5508,14 @@ impl App {
     fn apply_level(&mut self) {
         let t = &self.state.transport;
         let level = if t.muted || std::env::var("UMAKBANG_MUTE").is_ok() { 0.0 } else { t.volume };
-        if let Some(player) = &self.player {
+        if let Some(player) = self.player.as_mut() {
             player.set_volume(level);
         }
     }
 
     fn apply_speed(&mut self) {
         let bpm = self.state.now.as_ref().and_then(|n| n.file.bpm);
-        if let Some(player) = &self.player {
+        if let Some(player) = self.player.as_mut() {
             player.set_speed(rate_for(bpm, self.state.transport.varispeed) as f32);
         }
     }
@@ -7146,5 +7248,40 @@ mod tests {
         let here = root.join(format!("umakbang-missing-{}.wav", std::process::id()));
         assert_eq!(missing_part(&here.to_string_lossy()), Some(here.clone()));
         assert_eq!(missing_part(&root.to_string_lossy()), None);
+    }
+
+    /// The toolbar's New folder, through the prompt to a row on screen.
+    #[test]
+    fn new_folder_lands_on_disk_and_in_the_table() {
+        let base = std::env::temp_dir().join(format!("umakbang-newfolder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib = base.join("Lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join("beat.wav"), b"RIFF").unwrap();
+        let data_path = base.join("umakbang-data.json");
+        std::fs::write(&data_path, serde_json::json!({ "settings": { "roots": [{ "path": lib.to_string_lossy(), "label": "Lib" }] } }).to_string()).unwrap();
+        let db = base.join("library.db");
+        let library = crate::library::Library::open(&db).unwrap();
+        let id = library.ensure_folder(None, "Lib", "Lib").unwrap();
+        library.sync_folder(id, &lib);
+        let data = crate::userdata::UserData::load(&data_path);
+        let mut app = super::App::new(library, data, db);
+        app.open(id, true);
+        app.press_new_folder();
+        assert!(app.state.prompt.is_some(), "the button opens the name prompt");
+        if let Some(prompt) = app.state.prompt.as_mut() {
+            prompt.field.value = "Fresh".into();
+        }
+        app.submit_prompt();
+        assert!(app.state.prompt.is_none(), "error: {:?}", app.state.prompt.as_ref().and_then(|p| p.error.clone()));
+        assert!(lib.join("Fresh").is_dir());
+        let rows: Vec<String> = (0..crate::table::row_count(&app.state))
+            .filter_map(|i| match crate::table::row_at(&app.state, i) {
+                Some(crate::table::RowRef::Folder(f)) => Some(f.name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(rows.contains(&"Fresh".to_string()), "rows: {rows:?}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

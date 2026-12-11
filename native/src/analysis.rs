@@ -452,6 +452,8 @@ pub struct Result {
     pub key: Option<(String, f64)>,
     /// The key came from the external command, which states rather than estimates: no fit.
     pub external: bool,
+    /// For a project or preset, which is checked rather than decoded: what `flp_guard` found.
+    pub threat: Option<String>,
 }
 
 /// `analysis:externalKey`: the command with `{file}` filled in, through the shell, its output
@@ -536,6 +538,15 @@ impl Queue {
                     }
                 };
                 let (path, wants_key) = next;
+                // A project rides the same queue to be checked for the bitmap exploit: it has no
+                // audio to decode, and the check is one read of a few megabytes.
+                if crate::flp_guard::applies(&path) {
+                    let threat = crate::flp_guard::check_file(Path::new(&path));
+                    if proxy.send_event(Wake::Analysed(Result { path, bpm: None, key: None, external: false, threat })).is_err() {
+                        return;
+                    }
+                    continue;
+                }
                 let _ = proxy.send_event(Wake::Analysing(path.clone()));
                 // A configured command answers for the key instead of the detector.
                 let command = queue.key_command.lock().map(|c| c.clone()).unwrap_or_default();
@@ -556,8 +567,9 @@ impl Queue {
                         },
                         external: external.is_some(),
                         path,
+                        threat: None,
                     },
-                    None => Result { path, bpm: None, key: None, external: false },
+                    None => Result { path, bpm: None, key: None, external: false, threat: None },
                 };
                 if proxy.send_event(Wake::Analysed(result)).is_err() {
                     return;

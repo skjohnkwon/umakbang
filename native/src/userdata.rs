@@ -154,6 +154,9 @@ pub struct UserData {
     /// How well the detected key fitted; under 0.55 it is drawn dimmed.
     #[serde(rename = "detectedKeyFit")]
     pub detected_key_fit: HashMap<String, f64>,
+    /// Projects carrying the FL Studio bitmap exploit (`flp_guard`), with what was found.
+    #[serde(rename = "flpThreats")]
+    pub flp_threats: HashMap<String, String>,
     pub notes: HashMap<String, String>,
     /// `annotatedAs`: the size and mtime of the file each rating, tag and note was made on, so a
     /// file moved outside umakbang can be told from a different one saved at the same path.
