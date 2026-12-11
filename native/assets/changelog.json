@@ -1,5 +1,19 @@
 [
  {
+  "version": "0.5.2",
+  "date": "2026-12-10",
+  "changes": [
+   "Projects are checked for the FL Studio bitmap exploit, the one that runs code when a crafted .flp is opened in FL Studio older than 2026.2. The check rides along with tempo and key detection as projects come on screen, and Reprocess all sweeps the whole library. A project carrying it is marked in red and says so; don't open it in an old FL Studio.",
+   "umakbang no longer freezes for several seconds after opening on a library where rated or tagged files had moved, and clicking during that freeze no longer gets it closed as not responding.",
+   "Other machines on your tailnet appear under Devices in the sidebar and are browsed folder by folder, with their stars, tags and detected keys, instead of downloading a whole library to look at one folder. Playing a file from another machine keeps it, so it plays again instantly and survives a dropped connection.",
+   "The player floats over the list on frosted glass. Settings, Window, Hardware acceleration draws the window on the graphics card, which makes scrolling much smoother.",
+   "Dragging files onto the other half of a split moves them there (hold Ctrl to copy), and Paste and New folder work in Downloads. The New folder button in the toolbar works again.",
+   "Searching finds files by their tags, including tags put on a folder above them, and a search lists only matching files.",
+   "Opening and closing the window no longer starts or pauses the music, and unplugging or switching audio devices no longer hangs playback.",
+   "The import wizard opens fast with a big backup and lists only the folders still waiting for an answer."
+  ]
+ },
+ {
   "version": "0.5.1",
   "date": "2026-11-27",
   "changes": [
