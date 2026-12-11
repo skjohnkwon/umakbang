@@ -741,7 +741,12 @@ mod tests {
         // The speed is set as rodio's own player sets it: from a flag, read every few ms.
         let faster = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = faster.clone();
-        let source = Prefetch::new(Signal { frames: 88200, at: 0, stall_at: None, ramp: false })
+        let source = Prefetch::new(Signal { frames: 88200, at: 0, stall_at: None, ramp: false });
+        // A head start for the decoding thread, which fits the whole track in what it reads
+        // ahead: read before it runs and the gap is padded with silence (the starved case,
+        // tested below), which on a busy CI runner added 2,265 frames and failed the count.
+        std::thread::sleep(Duration::from_millis(250));
+        let source = source
             .speed(1.0)
             .periodic_access(Duration::from_millis(5), move |s| {
                 if flag.load(std::sync::atomic::Ordering::Relaxed) {
